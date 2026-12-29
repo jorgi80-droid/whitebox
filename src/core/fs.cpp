@@ -1,9 +1,9 @@
 #include "fs.h"
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <ShlObj_core.h>
-#include <Shlobj.h>
-#include <Windows.h>
+#include <shlobj.h>
+
+#include <windows.h>
 #include <shellapi.h>
 #endif
 

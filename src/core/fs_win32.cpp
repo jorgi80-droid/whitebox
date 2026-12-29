@@ -2,7 +2,7 @@
 #include "fs.h"
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <Windows.h>
+#include <windows.h>
 
 #include "bit_manipulation.h"
 

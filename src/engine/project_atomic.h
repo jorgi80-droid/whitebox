@@ -21,7 +21,7 @@
 #include <string>
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <Windows.h>
+#include <windows.h>
 #include <io.h>
 #else
 #include <unistd.h>

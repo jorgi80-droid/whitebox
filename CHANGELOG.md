@@ -13,6 +13,50 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 01:50 WIB — Build Windows siap ujicoba: portabilitas MinGW (WB-021)
+
+Basis: master `2adc6e3` (P1 WASAPI selesai). Tetap kode yang ada
+(C++/ImGui/Vulkan), tanpa TypeScript/WebView2/QML.
+
+### Diperbaiki
+
+- WB-021 kapitalisasi header/library Windows dinormalkan ke
+  lowercase agar cross-build MinGW di Linux jalan (MSVC tidak
+  terpengaruh, filesystem Windows case-insensitive):
+  `windows.h`, `audioclient.h`, `functiondiscoverykeys_devpkey.h`,
+  `psapi.h`, `shlobj.h`, `shobjidl.h`, link `avrt`/`dwmapi`.
+  File: `src/core/fs.cpp`, `src/core/fs_win32.cpp`,
+  `src/core/memory.cpp`, `src/core/mem_info.cpp`,
+  `src/core/timing.cpp`, `src/core/thread.cpp`,
+  `src/engine/audio_io_wasapi.cpp`, `src/engine/project_atomic.h`,
+  `src/gfx/vsync_provider.cpp`, `src/window_manager.cpp`,
+  `CMakeLists.txt`.
+- WB-021 `src/gfx/vsync_provider.cpp`: `d3dkmthk.h` hanya dipakai
+  bila tersedia (`__has_include`); MinGW memakai fallback
+  `DwmFlush()`. MSVC tetap jalur D3DKMT.
+- WB-021 `src/core/thread.cpp`: SEH `__try/__except` penamaan
+  thread hanya untuk MSVC; MinGW melewatinya.
+- WB-021 `CMakeLists.txt`: link `ksuser` untuk GUID
+  `KSDATAFORMAT_SUBTYPE_*` di MinGW; runtime MinGW di-static-link
+  (`-static-libgcc -static-libstdc++`) agar paket ujicoba tidak
+  membawa DLL runtime lepas selain `libwinpthread-1.dll`.
+- Label versi terlihat: judul jendela `whitebox 0.1.0`
+  (`WB_VERSION_STRING` dari versi CMake,
+  `src/window_manager.cpp`), dan `taskbar_list->Release()` di
+  shutdown kini dicek null.
+
+### Verifikasi
+
+- Cross-build Windows x86-64 Release sungguhan di Linux:
+  MinGW-w64 GCC 13 posix + Ninja + glslc, configure CPM semua
+  dependensi terunduh, build selesai exit 0.
+- Hasil `whitebox.exe` PE32+ x86-64; imports hanya DLL sistem
+  Windows plus `libwinpthread-1.dll` yang disertakan di paket.
+- Belum teruji: menjalankan exe di Windows Camila (WASAPI,
+  Vulkan/D3D11, VST3) — itu tujuan paket ujicoba ini.
+
+---
+
 ## 2026-12-30 01:16 WIB — P1 WB-013/WB-015/WB-014: driver WASAPI dan settings audio
 
 Basis: master `fc5e20d`. Tetap kode yang ada (C++/ImGui/Vulkan),

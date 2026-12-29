@@ -10,7 +10,7 @@
 #ifdef WB_PLATFORM_WINDOWS
 #define WIN32_LEAN_AND_MEAN
 #include <dwmapi.h>
-#include <shobjidl_core.h>
+#include <shobjidl.h>
 
 #define DWM_ATTRIBUTE_USE_IMMERSIVE_DARK_MODE 20
 #define DWM_ATTRIBUTE_CAPTION_COLOR           35
@@ -88,14 +88,19 @@ void init_window_manager() {
 
   SDL_AddEventWatch(event_watcher, nullptr);
 
-  main_window = SDL_CreateWindow("whitebox", 1280, 720, SDL_WINDOW_RESIZABLE);
+  main_window = SDL_CreateWindow("whitebox " WB_VERSION_STRING, 1280, 720, SDL_WINDOW_RESIZABLE);
   SDL_SetWindowMinimumSize(main_window, 640, 480);
   wm_setup_dark_mode(main_window);
 }
 
 void shutdown_window_manager() {
   SDL_DestroyWindow(main_window);
-  taskbar_list->Release();
+#ifdef WB_PLATFORM_WINDOWS
+  if (taskbar_list) {
+    taskbar_list->Release();
+    taskbar_list = nullptr;
+  }
+#endif
 }
 
 SDL_Window* wm_get_main_window() {

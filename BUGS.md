@@ -13,12 +13,12 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 01:16 WIB
+Terakhir diperbarui: 2026-12-30 01:50 WIB
 
 ## Ringkasan status
 
 - Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-009, WB-013,
-  WB-020.
+  WB-020, WB-021.
 - Sebagian: WB-005, WB-007, WB-008 (sandbox scan + reload
   component), WB-011, WB-014, WB-015.
 - Masih open: WB-005, WB-007, WB-008, WB-010, WB-012, WB-014,
@@ -360,3 +360,22 @@ terakhir), jadi tidak didaftarkan sebagai bug.
 - Masalah: tidak ada CLAP host; automation/envelope belum terbukti
   end-to-end; General settings hanya tombol Test; menu Open/Save mixer
   state tanpa handler terbukti.
+
+### WB-021 — Build Windows hanya jalan di MSVC (header/library case, SEH, D3DKMT)
+- Severity: sedang. Status: fixed 2026-12-30 01:50 WIB.
+- File: `CMakeLists.txt`, `src/core/fs.cpp`, `src/core/fs_win32.cpp`,
+  `src/core/memory.cpp`, `src/core/mem_info.cpp`, `src/core/timing.cpp`,
+  `src/core/thread.cpp`, `src/engine/audio_io_wasapi.cpp`,
+  `src/engine/project_atomic.h`, `src/gfx/vsync_provider.cpp`,
+  `src/window_manager.cpp`.
+- Masalah: cross-build MinGW gagal 10 error header kapital
+  (`Windows.h`, `Audioclient.h`, `ShlObj_core.h`, `shobjidl_core.h`),
+  SEH `__try/__except` tanpa guard MSVC, `d3dkmthk.h` tidak ada di
+  MinGW, link `-lAvrt/-lDwmapi` case salah, GUID KSDATAFORMAT
+  tanpa `ksuser`.
+- Fix: header/library lowercase, `shlobj.h`/`shobjidl.h`, SEH hanya
+  `_MSC_VER`, D3DKMT via `__has_include` dengan fallback `DwmFlush`,
+  link `ksuser`, runtime MinGW static.
+- Verifikasi: cross-build Windows x86-64 Release exit 0,
+  `whitebox.exe` PE32+ x86-64, imports DLL sistem +
+  `libwinpthread-1.dll`. Menjalankan di Windows Camila belum teruji.

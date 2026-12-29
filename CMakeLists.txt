@@ -249,7 +249,7 @@ set(WB_LINK_LIBRARIES
     vst3-sdk-hosting)
 
 if (WB_PLATFORM_WINDOWS)
-    set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} imgui-d3d11 Avrt Dwmapi)
+    set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} imgui-d3d11 avrt dwmapi ksuser)
 elseif (WB_PLATFORM_LINUX)
     set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} PkgConfig::LIBPULSE xcb X11 X11-xcb)
 endif ()
@@ -274,6 +274,12 @@ endif()
 
 add_executable(whitebox "src/main.cpp")
 target_link_libraries(whitebox whitebox-lib)
+target_compile_definitions(whitebox-lib PUBLIC WB_VERSION_STRING="${PROJECT_VERSION}")
+if (MINGW)
+    # Ship a testable exe without loose MinGW runtime DLLs.
+    target_link_options(whitebox PRIVATE -static-libgcc -static-libstdc++
+        -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
+endif()
 add_dependencies(whitebox wb-assets)
 set_target_properties(whitebox PROPERTIES
     CXX_STANDARD 20

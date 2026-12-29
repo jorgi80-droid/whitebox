@@ -2,8 +2,8 @@
 
 #if defined(WB_PLATFORM_WINDOWS)
 // clang-format off
-#include <Windows.h>
-#include <Psapi.h>
+#include <windows.h>
+#include <psapi.h>
 // clang-format on
 #endif
 

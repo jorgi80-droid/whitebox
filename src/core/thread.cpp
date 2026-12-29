@@ -5,7 +5,7 @@
 #include "debug.h"
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 namespace wb {
@@ -45,10 +45,14 @@ void set_current_thread_name(const char* name) {
     .szName = name,
     .dwThreadID = (DWORD)-1,
   };
+#ifdef _MSC_VER
   __try {
     RaiseException(MS_VC_EXCEPTION, 0, sizeof(info) / sizeof(ULONG_PTR), (ULONG_PTR*)&info);
   } __except (GetExceptionCode() == MS_VC_EXCEPTION ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_EXECUTE_HANDLER) {
   }
+#else
+  (void)info; // SEH thread naming is MSVC-only; MinGW builds skip it.
+#endif
 #endif
 }
 

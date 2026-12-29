@@ -1,7 +1,7 @@
 #include "audio_io.h"
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <Audioclient.h>
+#include <audioclient.h>
 #include <ks.h>
 #include <ksmedia.h>
 #include <wrl.h>
@@ -27,7 +27,7 @@
 #include <mmdeviceapi.h>
 #endif
 
-#include <Functiondiscoverykeys_devpkey.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <avrt.h>
 
 using namespace Microsoft::WRL;

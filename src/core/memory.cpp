@@ -1,7 +1,7 @@
 #include "memory.h"
 
 #if defined(WB_PLATFORM_WINDOWS)
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 #if defined(WB_PLATFORM_LINUX)

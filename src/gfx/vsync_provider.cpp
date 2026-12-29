@@ -2,10 +2,15 @@
 
 #ifdef WB_PLATFORM_WINDOWS
 #if 1
-#include <Windows.h>
+#include <windows.h>
 #include <winternl.h>
 #endif
-#include <D3dkmthk.h>
+#if defined(__has_include) && __has_include(<d3dkmthk.h>)
+#include <d3dkmthk.h>
+#define WB_HAS_D3DKMT 1
+#else
+#define WB_HAS_D3DKMT 0
+#endif
 #include <ntstatus.h>
 #include <dwmapi.h>
 #endif
@@ -14,10 +19,13 @@ namespace wb {
 
 #ifdef WB_PLATFORM_WINDOWS
 struct VsyncProviderWin32 : public VsyncProvider {
+#if WB_HAS_D3DKMT
     D3DKMT_WAITFORVERTICALBLANKEVENT wait_vblank {};
+#endif
     bool available = false;
 
     VsyncProviderWin32() {
+#if WB_HAS_D3DKMT
         DISPLAY_DEVICE dd {};
         dd.cb = sizeof(DISPLAY_DEVICE);
 
@@ -48,12 +56,18 @@ struct VsyncProviderWin32 : public VsyncProvider {
         wait_vblank.hDevice = 0;
         wait_vblank.VidPnSourceId = OpenAdapterData.VidPnSourceId;
         available = true;
+#else
+        available = true; // DwmFlush fallback
+#endif
     }
 
     virtual void wait_for_vblank() override {
         if (available) {
+#if WB_HAS_D3DKMT
             D3DKMTWaitForVerticalBlankEvent(&wait_vblank);
-            //DwmFlush();
+#else
+            DwmFlush();
+#endif
         } else {
             VsyncProvider::wait_for_vblank();
         }

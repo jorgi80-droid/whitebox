@@ -1,7 +1,7 @@
 #include "timing.h"
 
 #ifdef WB_PLATFORM_WINDOWS
-#include <Windows.h>
+#include <windows.h>
 #elif defined(WB_PLATFORM_LINUX)
 #include <time.h>
 #endif
