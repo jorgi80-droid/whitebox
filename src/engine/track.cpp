@@ -630,7 +630,7 @@ void Track::process(
     dsp::ParamValue& value = param_queue.values[i];
     switch (value.id) {
       case TrackParameter_Volume: parameter_state.volume = (float)value.value;
-#ifdef WB_DBG_LOG_PARAMETER_UPDATE
+#if defined(WB_DBG_LOG_PARAMETER_UPDATE) && WB_DBG_LOG_PARAMETER_UPDATE
         Log::debug("Volume changed: {} {}", parameter_state.volume, math::linear_to_db(parameter_state.volume));
 #endif
         break;
@@ -639,14 +639,14 @@ void Track::process(
         PanningCoefficient pan = calculate_panning_coefs(parameter_state.pan, PanningLaw::ConstantPower_3db);
         parameter_state.pan_coeffs[0] = pan.left;
         parameter_state.pan_coeffs[1] = pan.right;
-#ifdef WB_DBG_LOG_PARAMETER_UPDATE
+#if defined(WB_DBG_LOG_PARAMETER_UPDATE) && WB_DBG_LOG_PARAMETER_UPDATE
         Log::debug(
             "Pan changed: {} {} {}", parameter_state.pan, parameter_state.pan_coeffs[0], parameter_state.pan_coeffs[1]);
 #endif
         break;
       }
       case TrackParameter_Mute: parameter_state.mute = value.value > 0.0 ? 1.0f : 0.0f;
-#ifdef WB_DBG_LOG_PARAMETER_UPDATE
+#if defined(WB_DBG_LOG_PARAMETER_UPDATE) && WB_DBG_LOG_PARAMETER_UPDATE
         Log::debug("Mute changed: {}", parameter_state.mute);
 #endif
         break;

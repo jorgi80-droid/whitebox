@@ -7,6 +7,7 @@
 #include "app_event.h"
 #include "core/debug.h"
 #include "engine/audio_io.h"
+#include "engine/asio_logic.h"
 #include "engine/audio_io_logic.h"
 #include "engine/engine.h"
 #include "extern/json.hpp"
@@ -25,6 +26,23 @@ AudioFormat g_audio_output_format{};
 AudioFormat g_audio_input_format{};
 uint32_t g_audio_buffer_size = 128;
 bool g_audio_exclusive_mode = false;
+
+namespace {
+// ASIO is the primary DAW driver on Windows (vendor drivers,
+// ASIO4ALL, FlexASIO: low latency, buffer control, control panel);
+// WASAPI exclusive/shared is the automatic fallback so Whitebox
+// still runs on machines without an ASIO driver (WB-018).
+bool asio_driver_available() {
+#if defined(WB_PLATFORM_WINDOWS)
+  init_audio_io(AudioIOType::ASIO);
+  bool available = g_audio_io && g_audio_io->get_output_device_count() > 0;
+  shutdown_audio_io();
+  return available;
+#else
+  return false;
+#endif
+}
+}  // namespace
 
 void load_settings_data() {
   Log::info("Loading user settings...");
@@ -70,6 +88,8 @@ void load_settings_data() {
       std::string audio_io_type_str = audio["type"].get<std::string>();
       if (audio_io_type_str == "wasapi") {
         g_audio_io_type = AudioIOType::WASAPI;
+      } else if (audio_io_type_str == "asio") {
+        g_audio_io_type = AudioIOType::ASIO;
       } else if (audio_io_type_str == "pulseaudio") {
         g_audio_io_type = AudioIOType::PulseAudio;
       }
@@ -120,6 +140,24 @@ void load_settings_data() {
     }
   }
 
+#if defined(WB_PLATFORM_WINDOWS)
+  // One-time migration (settings < 0.0.3): WASAPI playback was
+  // reported stuttering, so prefer ASIO when a driver exists. The
+  // choice is saved on exit and can be switched back in Settings.
+  bool old_settings = !settings.contains("version") || settings["version"] != "0.0.3";
+  if (old_settings && g_audio_io_type == AudioIOType::WASAPI && asio_driver_available()) {
+    Log::info("ASIO driver found; switching audio type from WASAPI to ASIO");
+    g_audio_io_type = AudioIOType::ASIO;
+    output_device_id = 0;
+    input_device_id = 0;
+  }
+  if (g_audio_io_type == AudioIOType::ASIO && !asio_driver_available()) {
+    Log::error("ASIO selected but no ASIO driver registered; falling back to WASAPI");
+    g_audio_io_type = AudioIOType::WASAPI;
+    output_device_id = 0;
+    input_device_id = 0;
+  }
+#endif
   init_audio_io(g_audio_io_type);
   if (!g_audio_io) {
     Log::error("Audio I/O unavailable; keeping saved device choices");
@@ -138,7 +176,7 @@ void load_settings_data() {
 
 void load_default_settings() {
 #if defined(WB_PLATFORM_WINDOWS)
-  g_audio_io_type = AudioIOType::WASAPI;
+  g_audio_io_type = asio_driver_available() ? AudioIOType::ASIO : AudioIOType::WASAPI;
 #elif defined(WB_PLATFORM_LINUX)
   g_audio_io_type = AudioIOType::PulseAudio;
 #else
@@ -156,11 +194,19 @@ void load_default_settings() {
   g_audio_input_format = g_audio_io->shared_mode_input_format;
   g_audio_output_format = g_audio_io->shared_mode_output_format;
 
-  static constexpr uint32_t default_buffer_size = 512;
   uint32_t sample_rate_value = get_sample_rate_value(g_audio_sample_rate);
-  uint32_t min_buffer_size = period_to_buffer_size(g_audio_io->min_period, sample_rate_value);
-  g_audio_buffer_size = align_buffer_size_up(
-      default_buffer_size > min_buffer_size ? default_buffer_size : min_buffer_size, g_audio_io->buffer_alignment);
+  if (g_audio_io->max_buffer_frames > 0) {
+    // ASIO: the driver's preferred size is its stable operating
+    // point; start there instead of guessing.
+    g_audio_buffer_size = asio_snap_buffer_size(
+        g_audio_io->preferred_buffer_frames, g_audio_io->min_buffer_frames, g_audio_io->max_buffer_frames,
+        g_audio_io->preferred_buffer_frames, g_audio_io->buffer_granularity);
+  } else {
+    static constexpr uint32_t default_buffer_size = 512;
+    uint32_t min_buffer_size = period_to_buffer_size(g_audio_io->min_period, sample_rate_value);
+    g_audio_buffer_size = align_buffer_size_up(
+        default_buffer_size > min_buffer_size ? default_buffer_size : min_buffer_size, g_audio_io->buffer_alignment);
+  }
 
   g_audio_io->close_device();
   shutdown_audio_io();
@@ -173,11 +219,12 @@ void save_settings_data() {
     std::filesystem::create_directory(path_def::wbpath);
   }
 
-  settings["version"] = "0.0.2";
+  settings["version"] = "0.0.3";
 
   switch (g_audio_io_type) {
 #ifdef WB_PLATFORM_WINDOWS
     case AudioIOType::WASAPI: settings["audio"]["type"] = "wasapi"; break;
+    case AudioIOType::ASIO: settings["audio"]["type"] = "asio"; break;
 #endif
 #ifdef WB_PLATFORM_LINUX
     case AudioIOType::PulseAudio: settings["audio"]["type"] = "pulseaudio"; break;
@@ -209,47 +256,75 @@ void save_settings_data() {
   }
 }
 
-void start_audio_engine() {
+namespace {
+bool start_audio_engine_attempt() {
   shutdown_audio_io();
   init_audio_io(g_audio_io_type);
   if (!g_audio_io) {
     Log::error("Audio I/O unavailable; engine not started");
-    return;
+    return false;
+  }
+  if (g_audio_io_type == AudioIOType::ASIO && g_audio_io->get_output_device_count() == 0) {
+    Log::error("ASIO: no driver registered");
+    return false;
   }
   if (!g_audio_io->open_device(g_output_device_properties.id, g_input_device_properties.id)) {
-    // Fall back to the system defaults, then to output-only: a
-    // missing input must not silence playback.
+    // Fall back to the defaults, then to output-only: a missing
+    // input must not silence playback. For ASIO both ids name the
+    // same driver, so the default retry is the meaningful one.
     g_input_device_properties = g_audio_io->default_input_device;
     g_output_device_properties = g_audio_io->default_output_device;
     if (!g_audio_io->open_device(g_output_device_properties.id, g_input_device_properties.id) &&
         !g_audio_io->open_device(g_output_device_properties.id, 0)) {
       Log::error("Cannot open any audio device");
-      return;
+      return false;
     }
   }
+  // Keep the saved device choice in sync with what actually opened
+  // (ASIO driver picked by fallback, WASAPI default, ...).
+  if (g_audio_io->current_output_device_id != 0 &&
+      g_output_device_properties.id != g_audio_io->current_output_device_id) {
+    uint32_t idx = g_audio_io->get_output_device_index(g_audio_io->current_output_device_id);
+    if (idx != WB_INVALID_AUDIO_DEVICE_INDEX)
+      g_output_device_properties = g_audio_io->get_output_device_properties(idx);
+  }
+  if (g_audio_io_type == AudioIOType::ASIO)
+    g_input_device_properties = g_output_device_properties;
 
   g_audio_io->set_on_device_removed_cb(
       [](void* userdata) { app_event_push(AppEvent::audio_device_removed_event, nullptr, 0); });
 
-  auto apply_shared = []() {
+  auto apply_shared = [](bool keep_sample_rate) {
     g_audio_output_format = g_audio_io->shared_mode_output_format;
     g_audio_input_format = g_audio_io->shared_mode_input_format;
-    g_audio_sample_rate = g_audio_io->shared_mode_sample_rate;
+    if (!keep_sample_rate)
+      g_audio_sample_rate = g_audio_io->shared_mode_sample_rate;
   };
+  bool is_asio = g_audio_io_type == AudioIOType::ASIO;
   if (!g_audio_exclusive_mode || !g_audio_io->exclusive_mode_support()) {
     g_audio_exclusive_mode = false;
-    apply_shared();
+    // ASIO sample rate is a user/driver choice, not a mix format:
+    // keep the requested rate, the backend asks the driver.
+    apply_shared(is_asio);
   }
 
   auto try_start = []() -> bool {
     uint32_t sample_rate_value = get_sample_rate_value(g_audio_sample_rate);
     if (sample_rate_value == 0)
       return false;
-    uint32_t min_buffer_size = period_to_buffer_size(g_audio_io->min_period, sample_rate_value);
-    if (g_audio_buffer_size < min_buffer_size)
-      g_audio_buffer_size = min_buffer_size;
-    // Align UP: rounding down can drop below the device minimum.
-    g_audio_buffer_size = align_buffer_size_up(g_audio_buffer_size, g_audio_io->buffer_alignment);
+    if (g_audio_io->max_buffer_frames > 0) {
+      // Snap to a size the driver accepts before configuring the
+      // engine, so engine block and driver block always match.
+      g_audio_buffer_size = asio_snap_buffer_size(
+          g_audio_buffer_size, g_audio_io->min_buffer_frames, g_audio_io->max_buffer_frames,
+          g_audio_io->preferred_buffer_frames, g_audio_io->buffer_granularity);
+    } else {
+      uint32_t min_buffer_size = period_to_buffer_size(g_audio_io->min_period, sample_rate_value);
+      if (g_audio_buffer_size < min_buffer_size)
+        g_audio_buffer_size = min_buffer_size;
+      // Align UP: rounding down can drop below the device minimum.
+      g_audio_buffer_size = align_buffer_size_up(g_audio_buffer_size, g_audio_io->buffer_alignment);
+    }
     g_engine.set_audio_channel_config(2, 2, g_audio_buffer_size, sample_rate_value);
     return g_audio_io->start(
         &g_engine,
@@ -262,16 +337,26 @@ void start_audio_engine() {
   };
 
   if (try_start())
-    return;
+    return true;
+
+  if (is_asio) {
+    // Driver refused the rate/buffer: retry once at the driver's
+    // own current rate and preferred buffer before giving up.
+    Log::error("ASIO start failed; retrying at driver rate/preferred buffer");
+    apply_shared(false);
+    if (g_audio_io->preferred_buffer_frames > 0)
+      g_audio_buffer_size = g_audio_io->preferred_buffer_frames;
+    if (try_start())
+      return true;
+    return false;
+  }
 
   if (g_audio_exclusive_mode) {
-    // Exclusive was rejected by the device: fall back to shared for
-    // this session instead of leaving the DAW silent, and say so.
     Log::error("Exclusive mode start failed; falling back to shared mode");
     g_audio_exclusive_mode = false;
-    apply_shared();
+    apply_shared(false);
     if (try_start())
-      return;
+      return true;
   }
 
   // Shared start can still fail on an input/output rate mismatch:
@@ -281,17 +366,36 @@ void start_audio_engine() {
   shutdown_audio_io();
   init_audio_io(g_audio_io_type);
   if (!g_audio_io)
-    return;
+    return false;
   g_output_device_properties = g_audio_io->default_output_device;
   g_input_device_properties = {};
   g_audio_exclusive_mode = false;
   if (!g_audio_io->open_device(g_output_device_properties.id, 0))
-    return;
+    return false;
   g_audio_io->set_on_device_removed_cb(
       [](void* userdata) { app_event_push(AppEvent::audio_device_removed_event, nullptr, 0); });
-  apply_shared();
-  if (!try_start())
-    Log::error("Audio engine could not be started");
+  apply_shared(false);
+  return try_start();
+}
+}  // namespace
+
+void start_audio_engine() {
+  if (start_audio_engine_attempt())
+    return;
+#if defined(WB_PLATFORM_WINDOWS)
+  if (g_audio_io_type == AudioIOType::ASIO) {
+    // Widest compatibility: no ASIO driver or a broken one must
+    // never leave the DAW silent on a Windows machine.
+    Log::error("ASIO unavailable or failed; falling back to WASAPI");
+    g_audio_io_type = AudioIOType::WASAPI;
+    g_output_device_properties = {};
+    g_input_device_properties = {};
+    g_audio_exclusive_mode = false;
+    if (start_audio_engine_attempt())
+      return;
+  }
+#endif
+  Log::error("Audio engine could not be started");
 }
 
 void pause_audio_engine() {

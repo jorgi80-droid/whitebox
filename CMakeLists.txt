@@ -112,6 +112,8 @@ set(WB_SOURCES
     "src/engine/audio_io.h"
     "src/engine/audio_io_logic.h"
     "src/engine/audio_io_wasapi.cpp"
+    "src/engine/audio_io_asio.cpp"
+    "src/engine/asio_logic.h"
     "src/engine/audio_io_pulseaudio.cpp"
     "src/engine/audio_record.cpp"
     "src/engine/audio_record.h"
@@ -249,7 +251,7 @@ set(WB_LINK_LIBRARIES
     vst3-sdk-hosting)
 
 if (WB_PLATFORM_WINDOWS)
-    set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} imgui-d3d11 avrt dwmapi ksuser)
+    set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} imgui-d3d11 avrt dwmapi ksuser advapi32 ole32)
 elseif (WB_PLATFORM_LINUX)
     set(WB_LINK_LIBRARIES ${WB_LINK_LIBRARIES} PkgConfig::LIBPULSE xcb X11 X11-xcb)
 endif ()

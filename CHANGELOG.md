@@ -13,6 +13,73 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 02:42 WIB — Driver ASIO Windows + fallback WASAPI (WB-018, WB-022)
+
+Basis: master `b5372a1`. Laporan Camila 2026-12-30 02:42 WIB: paket sebelumnya
+dicoba play lagu di Windows masih patah-patah, minta driver ASIO
+terbaik untuk DAW dengan widest compatibility, ringan, fungsi oke.
+
+### Keputusan driver
+
+- ASIO primer untuk DAW: driver vendor, ASIO4ALL, dan FlexASIO
+  berbagi interface latency rendah, kontrol buffer/sample rate,
+  multi-channel, dan control panel yang sama.
+- WASAPI exclusive/shared tetap fallback otomatis bila ASIO tidak
+  ada atau gagal init/start, supaya tetap jalan di semua Windows.
+- WDM-KS ditolak (rapuh antar-device), DirectSound ditolak (tidak
+  ada jalur monitoring latency rendah yang layak dipertahankan).
+- Lisensi: tidak ada kode/header/binary Steinberg ASIO SDK yang
+  dipakai atau didistribusikan; deklarasi ABI host minimal ditulis
+  sendiri di `src/engine/audio_io_asio.cpp`, driver dimuat dari
+  sistem user.
+
+### Ditambah / diperbaiki
+
+- WB-018 backend ASIO Windows nyata
+  (`src/engine/audio_io_asio.cpp`, `src/engine/asio_logic.h`):
+  enumerasi driver terdaftar `HKLM\SOFTWARE\ASIO` (termasuk
+  ASIO4ALL/FlexASIO), init COM, getChannels, getBufferSize
+  min/max/preferred/granularity, can/get/setSampleRate,
+  createBuffers input+output stereo, callback
+  bufferSwitch/bufferSwitchTimeInfo, sampleRateDidChange,
+  reset/buffer-size/resync request ditangani lewat restart event,
+  latenciesChanged, outputReady bila driver mendukung,
+  start/stop/disposeBuffers, control panel driver, latency
+  input/output dilaporkan. Format Int16/24/32, Float32/64,
+  Int32 valid-bit 16/18/20/24, LSB dan MSB dikonversi ke engine.
+- WB-018 Settings Audio: Type ASIO muncul di Windows berlabel
+  recommended, combo ASIO Driver, tombol ASIO Control Panel,
+  sample rate yang didukung driver, buffer hanya ukuran valid
+  driver (preferred ditandai), latency ms ditampilkan. Ganti
+  driver/type berlaku tanpa restart aplikasi.
+  File: `src/ui/settings.cpp`, `src/config.cpp`,
+  `src/engine/audio_io.h`, `src/engine/audio_io.cpp`,
+  `CMakeLists.txt` (link `advapi32`/`ole32`).
+- WB-018/WB-022 default Windows: settings lama (< 0.0.3) sekali
+  dimigrasi WASAPI -> ASIO bila driver terdaftar, pilihan tersimpan
+  sesudahnya dan bisa dikembalikan manual; settings baru memilih
+  ASIO bila ada. ASIO gagal/tidak ada jatuh ke WASAPI dengan pesan
+  error jelas, tidak crash, tidak senyap.
+- WB-022 jalur patah-patah: buffer ASIO mulai dari preferred
+  driver dan di-snap ke ukuran valid sebelum engine dikonfigurasi
+  (block engine = block driver); callback ASIO tanpa alokasi,
+  lock, logging, atau polling; makro log parameter track yang
+  masih bisa aktif di Debug diperbaiki (`#ifdef` -> `#if ... &&`)
+  di `src/engine/track.cpp`.
+
+### Verifikasi
+
+- Test terisolasi ASan+UBSan: asio_logic + audio_io_logic
+  155 assertions/12 test cases lulus; suite gabungan
+  asio/vector/queue/threading/plugin-lifecycle/project
+  621 assertions/33 test cases lulus.
+- Cross-build Windows x86-64 Release MinGW exit 0, paket testable
+  baru dibuat dari build ini (hash di laporan pengiriman).
+- Belum teruji: ASIO nyata di Windows Camila (driver vendor/
+  ASIO4ALL/FlexASIO, play tidak patah, control panel, cabut
+  device) — itu tujuan paket ujicoba ini. Routing masih stereo
+  2 in/2 out; CoreAudio/ALSA/JACK/PipeWire tetap belum ada.
+
 ## 2026-12-30 01:50 WIB — Build Windows siap ujicoba: portabilitas MinGW (WB-021)
 
 Basis: master `2adc6e3` (P1 WASAPI selesai). Tetap kode yang ada

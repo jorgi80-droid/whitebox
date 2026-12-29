@@ -20,7 +20,7 @@ using AudioDeviceRemovedCb = void (*)(void* userdata);
 
 enum class AudioIOType {
   WASAPI,
-  ASIO,       // Unimplemented
+  ASIO,       // Windows ASIO host (audio_io_asio.cpp)
   CoreAudio,  // Unimplemented
   PulseAudio,
 };
@@ -83,6 +83,14 @@ struct AudioIO {
   AudioDevicePeriod min_period = 0;
   bool low_latency_shared_mode{};
   uint32_t buffer_alignment = 1;  // never 0: callers divide/modulo by it
+  // Explicit buffer constraints when the backend reports them
+  // (ASIO getBufferSize). max_buffer_frames == 0 means unknown.
+  uint32_t min_buffer_frames = 0;
+  uint32_t max_buffer_frames = 0;
+  uint32_t preferred_buffer_frames = 0;
+  int32_t buffer_granularity = 0;  // ASIO: -1 power-of-two, 0 preferred only
+  uint32_t input_latency_frames = 0;
+  uint32_t output_latency_frames = 0;
   bool open = false;
 
   uint32_t get_input_device_count() const {
@@ -177,6 +185,11 @@ struct AudioIO {
       AudioFormat output_format,
       AudioDeviceSampleRate sample_rate,
       AudioThreadPriority priority) = 0;
+
+  // Driver control panel (ASIO). False when the backend has none.
+  virtual bool open_control_panel() {
+    return false;
+  }
 };
 
 inline static uint32_t period_to_buffer_size(AudioDevicePeriod period, uint32_t sample_rate) {

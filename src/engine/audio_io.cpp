@@ -14,8 +14,14 @@ void init_audio_io(AudioIOType type) {
   Log::info("Initializing audio I/O...");
   switch (type) {
     case AudioIOType::WASAPI: g_audio_io = create_audio_io_wasapi(); break;
+    case AudioIOType::ASIO: g_audio_io = create_audio_io_asio(); break;
     case AudioIOType::PulseAudio: g_audio_io = create_audio_io_pulseaudio(); break;
-    default: assert(false && "Unimplemented Audio IO");
+    default:
+      // Unimplemented backends fail cleanly so config can fall
+      // back instead of asserting in a release build (WB-018).
+      Log::error("Audio I/O type not implemented on this platform");
+      g_audio_io = nullptr;
+      break;
   }
 }
 

@@ -13,16 +13,18 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 01:50 WIB
+Terakhir diperbarui: 2026-12-30 02:42 WIB
 
 ## Ringkasan status
 
 - Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-009, WB-013,
   WB-020, WB-021.
 - Sebagian: WB-005, WB-007, WB-008 (sandbox scan + reload
-  component), WB-011, WB-014, WB-015.
+  component), WB-011, WB-014, WB-015, WB-018 (ASIO Windows ada,
+  CoreAudio/routing lebar belum), WB-022 (ASIO + fallback ada,
+  play nyata di Windows Camila belum terverifikasi).
 - Masih open: WB-005, WB-007, WB-008, WB-010, WB-012, WB-014,
-  WB-015, WB-016, WB-017, WB-018, WB-019.
+  WB-015, WB-016, WB-017, WB-018, WB-019, WB-022.
 
 Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
 `clips.end()` tidak terbukti (lower_bound custom clamp ke elemen
@@ -347,11 +349,29 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   I/O di semua platform.
 
 ### WB-018 — ASIO dan CoreAudio belum diimplementasikan
-- Severity: sedang. Status: open.
-- File: `src/engine/audio_io.h`, `src/engine/audio_io.cpp`.
-- Masalah: enum bertanda Unimplemented, tipe lain kena assert;
+- Severity: sedang. Status: sebagian fixed 2026-12-30 02:42 WIB (ASIO Windows).
+- File: `src/engine/audio_io_asio.cpp`, `src/engine/asio_logic.h`,
+  `src/engine/audio_io.h`, `src/engine/audio_io.cpp`,
+  `src/config.cpp`, `src/ui/settings.cpp`.
+- Masalah awal: enum bertanda Unimplemented, tipe lain kena assert;
   macOS tidak punya backend dan default type tak terinisialisasi.
   ALSA/JACK/PipeWire juga tidak ada di master.
+- Fix: backend ASIO Windows nyata tanpa Steinberg SDK (deklarasi
+  ABI host ditulis sendiri): enumerasi registry
+  `HKLM\SOFTWARE\ASIO` termasuk ASIO4ALL/FlexASIO, init COM,
+  channels/buffer size/sample rate, createBuffers stereo in/out,
+  callback bufferSwitch/timeInfo, reset/sample-rate-change
+  ditangani, outputReady, control panel, latency dilaporkan,
+  format Int16/24/32 Float32/64 LSB/MSB. ASIO primer di Windows,
+  WASAPI exclusive/shared fallback otomatis bila ASIO tidak ada
+  atau gagal. Backend tak terimplementasi kini gagal bersih,
+  bukan assert.
+- Sisa: CoreAudio macOS, ALSA/JACK/PipeWire Linux, routing
+  multi-channel di luar stereo 2 in/2 out, driver ASIO 32-bit
+  tidak bisa dimuat aplikasi 64-bit, ASIO nyata di Windows
+  Camila belum terverifikasi.
+- Verifikasi: test asio_logic ASan+UBSan dan cross-build Windows
+  Release lulus (angka di CHANGELOG 2026-12-30 02:42 WIB).
 
 ### WB-019 — CLAP, automation, dan stub UI lain
 - Severity: rendah-sedang. Status: open.
@@ -379,3 +399,22 @@ terakhir), jadi tidak didaftarkan sebagai bug.
 - Verifikasi: cross-build Windows x86-64 Release exit 0,
   `whitebox.exe` PE32+ x86-64, imports DLL sistem +
   `libwinpthread-1.dll`. Menjalankan di Windows Camila belum teruji.
+
+### WB-022 — Play lagu patah-patah di WASAPI (laporan Camila)
+- Severity: tinggi (Windows). Status: sebagian fixed 2026-12-30 02:42 WIB.
+- File: `src/engine/audio_io_asio.cpp`, `src/config.cpp`,
+  `src/ui/settings.cpp`, `src/engine/track.cpp`.
+- Masalah: paket `Whitebox-0.1.0-b5372a1` dicoba Camila play lagu
+  di Windows-nya, suara masih patah-patah di jalur WASAPI.
+- Fix: ASIO jadi driver primer DAW (preferred buffer driver,
+  callback tanpa alokasi/lock/logging/polling, latency
+  dilaporkan), WASAPI tetap fallback otomatis; settings lama
+  sekali dimigrasi ke ASIO bila driver ada; makro log parameter
+  track di Debug diperbaiki agar tidak logging dari audio thread.
+- Sisa: bukti play tidak patah harus dari Windows Camila dengan
+  driver ASIO-nya; bila masih patah, data yang dibutuhkan:
+  nama driver, buffer size, sample rate, dan apakah patah juga
+  di buffer 512. Dropped block karena editor_lock (WB-005/007)
+  dan CPU plugin tetap kandidat terpisah.
+- Verifikasi: test terisolasi dan cross-build di CHANGELOG
+  2026-12-30 02:42 WIB; runtime Windows belum teruji di sini.
