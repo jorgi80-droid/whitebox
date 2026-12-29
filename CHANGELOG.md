@@ -13,6 +13,92 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 00:58 WIB — P0 WB-005/WB-007: disiplin threading UI vs audio
+
+Basis: master `6094cc2`. Tetap C++, master fork saja.
+
+### Diperbaiki
+
+- WB-005 `src/engine/engine.h`: aturan threading didokumentasikan di
+  kode — satu `editor_lock` untuk UI/editor dan audio thread; mutasi
+  struktur hanya saat audio stop atau di bawah lock itu; objek
+  di-unpublish di bawah lock dan dihancurkan sesudah unlock; pesan
+  UI ke audio non-blocking; tidak ada logging/alokasi/wait di thread
+  audio.
+- WB-005 `src/engine/engine.cpp`: `set_audio_channel_config` (resize
+  mixing/effect buffer), `solo_track`, `arm_track_recording`,
+  `set_track_input`, `move_track`, dan `get_song_length` kini di
+  bawah `editor_lock` dengan cek bounds; helper
+  `set_track_input_locked_` mencegah deadlock dari `delete_track`
+  yang sudah memegang lock. `update_audio_visualization` mengambil
+  snapshot daftar track di bawah lock. New/Open project sudah
+  menghentikan audio sebelum clear/load dan tetap begitu.
+  `record()` men-join recorder thread lama sebelum menggantinya.
+- WB-007 `src/engine/engine.cpp`: `Engine::process` memakai
+  `try_lock` — bila edit struktural sedang berjalan, block itu
+  dibuang sebagai silence dan dihitung di `dropped_process_blocks`,
+  thread realtime tidak lagi spin menunggu editor. Lock tetap
+  dipegang selama block (itu yang membuat track yang di-unpublish
+  lalu dihapus aman tanpa refcount/epoch); clipping output dipindah
+  ke luar lock. Sample rate/beat duration tidak valid menghasilkan
+  silence, bukan division by zero.
+- WB-007 `src/core/queue.h`: `ConcurrentRingBuffer::push` tidak lagi
+  spin tanpa batas; queue penuh berarti drop yang dihitung
+  (`dropped_count()`). `set_capacity` memvalidasi kapasitas,
+  menolak alokasi gagal tanpa merusak storage lama, dan me-reset
+  posisi baca/tulis. `RingBuffer` yang rusak diperbaiki (pop
+  mengembalikan bool, size berkurang, destructor, kapasitas 0 aman).
+- WB-007 `src/engine/track.cpp/.h`: nilai volume/pan/mute terakhir
+  dan edit parameter plugin terakhir disimpan sebagai pending
+  coalesced atomik, jadi nilai final tetap sampai ke audio thread
+  walau pesan queue-nya ter-drop. Makro log diperbaiki
+  `_NDEBUG` -> `NDEBUG` dan semua log debug jalur audio dimatikan
+  default; log MidiNoteOn/Off tanpa syarat dihapus.
+- WB-014 sebagian `src/engine/audio_record.cpp/.h`:
+  `AudioRecordQueue::begin_write` tidak lagi memblokir thread audio
+  (`size_.wait` dihapus); queue penuh atau write kegedean di-drop
+  dan dihitung di `dropped_frames()`. `start()` me-reset posisi,
+  size, dan hitungan drop; buffer channel lama dibebaskan sebelum
+  alokasi ulang; `stop()` membangunkan semua waiter.
+- WB-014 sebagian `src/engine/audio_io_wasapi.cpp`,
+  `src/engine/audio_io_pulseaudio.cpp`: malloc queue input WASAPI
+  dicek dan gagal sebelum stream start, bukan assert di thread
+  realtime; assert format F32 dihapus (deinterleave mengonversi
+  format hasil negosiasi); makro thread-name `NDEBUG`; log di
+  callback PulseAudio dihapus.
+- `src/engine/clip.h`: tambah `#include <utility>` untuk
+  `std::exchange` yang selama ini bergantung include transitif.
+- Test baru `test/test_threading.cpp` (terdaftar di
+  `test/CMakeLists.txt`): queue penuh drop terhitung, set_capacity,
+  stress SPSC 200 ribu pesan, RingBuffer, Spinlock try_lock, dan
+  record queue drop.
+
+### Verifikasi
+
+- Compile terisolasi ASan+UBSan (`-fno-sanitize-recover=all`):
+  test_threading + test_queue + test_vector +
+  test_plugin_lifecycle lulus **384 assertions dalam 22 test
+  cases** (sebelumnya 316 assertions dalam 16 test cases).
+- Stress SPSC, spinlock, dan record queue juga lulus di bawah
+  ThreadSanitizer (`setarch -R`, karena TSan menolak mapping
+  memori VM ini dengan ASLR aktif).
+- `track.cpp` dan `engine.cpp` lulus syntax-check dengan stub
+  header spdlog/fmt/SDL buatan sendiri.
+- Belum terverifikasi: build penuh CMake/MSVC, WASAPI nyata, dan
+  perilaku dropout saat edit berat di Windows Camila.
+
+### Sisa yang tetap open
+
+- WB-005 sebagian: UI masih memegang pointer Track/Clip mentah
+  antar-frame (timeline/mixer/command); snapshot/refcount penuh
+  belum dibuat.
+- WB-007 sebagian: lock masih dipegang selama satu block proses;
+  edit lama berarti block silence terhitung, bukan lock-free.
+- WB-014 sebagian: alokasi buffer sekali di awal thread WASAPI dan
+  alokasi di dalam plugin pihak ketiga di luar kendali host.
+
+---
+
 ## 2026-12-30 00:47 WIB — P0 WB-008: siklus hidup plugin
 
 Basis: master `7a8175b`. Tetap C++, master fork saja.

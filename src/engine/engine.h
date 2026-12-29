@@ -38,7 +38,24 @@ struct Engine {
   std::string project_filename = "untitled.wb";
   ProjectInfo project_info;
   std::vector<Track*> tracks;
+
+  // Threading discipline (WB-005/WB-007):
+  // - editor_lock is the one lock shared by the UI/editor threads and
+  //   the audio thread. Engine::process() try-locks it for the whole
+  //   block; if an edit is in progress the block is dropped as
+  //   silence instead of making the realtime thread spin.
+  // - Every structural mutation (add/delete/move/clear tracks, clip
+  //   edits, track input groups, channel/buffer configuration,
+  //   project load) happens either with audio stopped or under
+  //   editor_lock. Objects are unpublished under the lock and only
+  //   destroyed after unlocking, so the audio thread can never reach
+  //   freed memory.
+  // - UI -> audio parameter/note messages go through the
+  //   non-blocking track message queue with coalesced pending values;
+  //   no UI path may spin waiting for the audio thread.
+  // - No logging, allocation, or blocking wait on the audio thread.
   mutable Spinlock editor_lock;
+  std::atomic<uint64_t> dropped_process_blocks{ 0 };
 
   double ppq = 96.0;
   volatile double playhead{};
@@ -83,8 +100,14 @@ struct Engine {
   void stop_record();
   
   void arm_track_recording(uint32_t slot, bool armed);
-  
+
   void set_track_input(uint32_t slot, TrackInputType mode, uint32_t index, bool armed);
+
+private:
+  // Caller must already hold editor_lock.
+  void set_track_input_locked_(uint32_t slot, TrackInputType mode, uint32_t index, bool armed);
+
+public:
 
   void edit_lock() {
     editor_lock.lock();

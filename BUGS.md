@@ -20,7 +20,7 @@ Terakhir diperbarui: 2026-12-30 00:47 WIB
 - Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-020.
 - Sebagian: WB-008 (sandbox scan + reload component), WB-009
   (note invalid saat load), WB-011.
-- Masih open: WB-005, WB-007, WB-008, WB-009, WB-010,
+- Masih open: WB-005 (sebagian), WB-007 (sebagian), WB-008, WB-009, WB-010,
   WB-012, WB-013, WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
 
 Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
@@ -94,10 +94,23 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   lulus ASan/UBSan.
 
 ### WB-005 — Race UI vs audio thread
-- Severity: tinggi. Status: open.
-- File: `src/engine/engine.cpp`, `src/engine/project.cpp`.
-- Masalah: `clear_all`, `set_audio_channel_config`, dan load project
-  mengubah tracks/buffer tanpa lock yang sama dengan audio thread.
+- Severity: tinggi. Status: sebagian fixed 2026-12-30 00:58 WIB.
+- File: `src/engine/engine.cpp`, `src/engine/engine.h`,
+  `src/engine/project.cpp`.
+- Masalah awal: `clear_all`, `set_audio_channel_config`, dan load
+  project mengubah tracks/buffer tanpa lock yang sama dengan audio
+  thread.
+- Fix: disiplin satu `editor_lock` didokumentasikan di `engine.h`.
+  `clear_all` melepas track di bawah lock lalu menghapus di luar
+  lock (WB-008); New/Open project menghentikan audio sebelum
+  clear/load; `set_audio_channel_config`, `solo_track`,
+  `arm_track_recording`, `set_track_input`, `move_track`,
+  `get_song_length`, dan snapshot `update_audio_visualization`
+  kini di bawah lock dengan cek bounds.
+- Sisa open: UI masih memegang pointer Track/Clip mentah
+  antar-frame (timeline/mixer/command) tanpa snapshot/refcount;
+  menghapus track yang sedang dirujuk UI di frame yang sama belum
+  dijamin aman oleh arsitektur saat ini.
 
 ### WB-006 — Plugin DB kosong/rusak bisa crash/overflow
 - Severity: tinggi. Status: **fixed 2026-12-30 00:34 WIB**.
@@ -123,13 +136,26 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   Windows Camila belum terverifikasi.
 
 ### WB-007 — Spinlock, logging, dan queue hang di jalur audio/UI
-- Severity: sedang-tinggi. Status: open.
+- Severity: sedang-tinggi. Status: sebagian fixed 2026-12-30 00:58 WIB.
 - File: `src/engine/engine.cpp`, `src/engine/track.cpp`,
-  `src/core/queue.h`.
-- Masalah: spinlock dipegang selama seluruh proses audio; makro
-  `_NDEBUG` salah sehingga debug log selalu aktif termasuk di audio
-  thread; queue pesan track kapasitas 64 push spin tanpa batas,
-  UI bisa hang bila audio thread berhenti.
+  `src/engine/track.h`, `src/core/queue.h`.
+- Masalah awal: spinlock dipegang selama seluruh proses audio;
+  makro `_NDEBUG` salah sehingga debug log selalu aktif termasuk di
+  audio thread; queue pesan track kapasitas 64 push spin tanpa
+  batas, UI bisa hang bila audio thread berhenti.
+- Fix: `Engine::process` try-lock dan membuang block sebagai
+  silence terhitung (`dropped_process_blocks`) bila edit berjalan,
+  thread realtime tidak spin; clipping output di luar lock. Makro
+  `NDEBUG` benar dan log jalur audio mati default, log note tanpa
+  syarat dihapus. `ConcurrentRingBuffer::push` non-blocking, drop
+  dihitung; nilai volume/pan/mute dan edit plugin terakhir
+  di-coalesce atomik agar tidak hilang saat queue penuh.
+  `set_capacity` memvalidasi dan me-reset posisi.
+- Sisa open: lock masih dipegang selama satu block proses, jadi
+  edit struktural lama menyebabkan block silence; snapshot
+  lock-free/refcount penuh belum dibuat.
+- Verifikasi: `test/test_threading.cpp`, ASan+UBSan dan TSan
+  lulus; dropout nyata di Windows belum terverifikasi.
 
 ### WB-008 — Siklus hidup plugin bocor dan kegagalan ditelan
 - Severity: sedang-tinggi. Status: sebagian fixed 2026-12-30 00:47 WIB;
@@ -239,11 +265,20 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   ditangani.
 
 ### WB-014 — Realtime-unsafe di thread audio
-- Severity: sedang. Status: open.
-- File: `src/engine/engine.cpp`, `src/engine/audio_io_wasapi.cpp`.
-- Masalah: record queue bisa memblokir thread audio, malloc dan assert
-  format di thread WASAPI, format non-F32 tetap diproses salah di
-  Release.
+- Severity: sedang. Status: sebagian fixed 2026-12-30 00:58 WIB.
+- File: `src/engine/engine.cpp`, `src/engine/audio_record.cpp`,
+  `src/engine/audio_record.h`, `src/engine/audio_io_wasapi.cpp`,
+  `src/engine/audio_io_pulseaudio.cpp`.
+- Masalah awal: record queue bisa memblokir thread audio, malloc
+  dan assert format di thread WASAPI, format non-F32 tetap diproses
+  salah di Release.
+- Fix: `AudioRecordQueue::begin_write` non-blocking, overflow
+  di-drop dan dihitung (`dropped_frames()`), state di-reset saat
+  start. Malloc queue WASAPI dicek sebelum stream start, assert
+  F32 dihapus, log callback PulseAudio dihapus.
+- Sisa open: alokasi buffer sekali di awal thread WASAPI masih ada;
+  alokasi/logging di dalam plugin VST3 pihak ketiga di luar kendali
+  host; perilaku di Windows nyata belum terverifikasi.
 
 ### WB-015 — Settings audio tidak round-trip dengan benar
 - Severity: sedang. Status: open.

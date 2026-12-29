@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "core/audio_buffer.h"
-#include "core/debug.h"
 #include "core/memory.h"
 #include "core/vector.h"
 #include "track_input.h"
@@ -26,6 +25,7 @@ struct AudioRecordBuffer {
   void init(uint32_t channel_count, uint32_t buffer_size, AudioFormat format) {
     uint32_t format_size = get_audio_format_size(format);
     uint32_t buffer_size_bytes = format_size * buffer_size * channel_count;
+    std::free(channel_buffer_);
     channel_buffer_ = std::malloc(buffer_size_bytes);
     assert(channel_buffer_ != nullptr && "Cannot allocate recording buffer");
   }
@@ -56,6 +56,11 @@ struct AudioRecordQueue {
   std::mutex reader_mtx_;
   std::condition_variable reader_cv_;
   bool running_ = false;
+  // Frames dropped because the reader fell behind. Written by the
+  // audio thread, read by UI/tests; overflow is recorded, never
+  // waited on.
+  std::atomic<uint64_t> dropped_frames_{ 0 };
+  bool write_in_progress_ = false;
 
   uint32_t current_write_pos = 0;
   uint32_t current_write_size = 0;
@@ -73,8 +78,14 @@ struct AudioRecordQueue {
   void start(AudioFormat format, uint32_t buffer_size, std::vector<TrackInputGroup>& input_mapping);
   void stop();
 
-  void begin_write(uint32_t write_size);
+  // Audio thread: never blocks. Returns false (and counts the
+  // dropped frames) when the queue cannot hold write_size more.
+  bool begin_write(uint32_t write_size);
   void end_write();
+
+  uint64_t dropped_frames() const {
+    return dropped_frames_.load(std::memory_order_relaxed);
+  }
 
   bool begin_read(uint32_t read_size);
   void end_read();

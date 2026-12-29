@@ -400,7 +400,6 @@ struct AudioIOPulseAudio2 : public AudioIO {
     if (!instance->running_.load(std::memory_order_relaxed)) {
       const pa_buffer_attr* actual_buffer_attr = pa_stream_get_buffer_attr(stream);
       pa_stream_begin_write(stream, &write_buffer, &nbytes);
-      Log::debug("Buffer size: {}", nbytes);
       std::memset(write_buffer, 0, nbytes);
       pa_stream_write(stream, write_buffer, nbytes, nullptr, 0, PA_SEEK_RELATIVE);
       return;

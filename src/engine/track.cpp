@@ -11,11 +11,16 @@
 #include "dsp/dsp_ops.h"
 #include "plughost/plugin_manager.h"
 
-#ifndef _NDEBUG
-#define WB_DBG_LOG_CLIP_ORDERING    1
-#define WB_DBG_LOG_NOTE_EVENT       1
+// Realtime rule: no logging from the audio thread, in any build.
+// These stay 0; enabling one is a deliberate local debugging choice,
+// never a release or default-debug behaviour. (The guard used to be
+// "#ifndef _NDEBUG", which is almost always true, so the logs were
+// on even in Release.)
+#ifndef NDEBUG
+#define WB_DBG_LOG_CLIP_ORDERING    0
+#define WB_DBG_LOG_NOTE_EVENT       0
 #define WB_DBG_LOG_AUDIO_EVENT      0
-#define WB_DBG_LOG_PARAMETER_UPDATE 1
+#define WB_DBG_LOG_PARAMETER_UPDATE 0
 #endif
 
 namespace wb {
@@ -47,6 +52,8 @@ Track::~Track() {
 void Track::set_volume(float db) {
   ui_parameter_state.volume_db = db;
   ui_parameter_state.volume = math::db_to_linear(db);
+  pending_volume.store(ui_parameter_state.volume, std::memory_order_relaxed);
+  pending_volume_dirty.store(true, std::memory_order_release);
   track_msg_queue.push({
     .type = TrackMessage::ParamChange,
     .param_change = {
@@ -58,6 +65,8 @@ void Track::set_volume(float db) {
 
 void Track::set_pan(float pan) {
   ui_parameter_state.pan = pan;
+  pending_pan.store(pan, std::memory_order_relaxed);
+  pending_pan_dirty.store(true, std::memory_order_release);
   track_msg_queue.push({
     .type = TrackMessage::ParamChange,
     .param_change = {
@@ -69,6 +78,8 @@ void Track::set_pan(float pan) {
 
 void Track::set_mute(bool mute) {
   ui_parameter_state.mute = mute;
+  pending_mute.store(mute ? 1.0f : 0.0f, std::memory_order_relaxed);
+  pending_mute_dirty.store(true, std::memory_order_release);
   track_msg_queue.push({
     .type = TrackMessage::ParamChange,
     .param_change = {
@@ -801,7 +812,6 @@ void Track::process_track_messages(double time) {
             .velocity = msg.midi_note_on.velocity,
           },
         });
-        Log::debug("MidiNoteOn: {} {}", msg.midi_note_on.key, time);
         break;
       case TrackMessage::MidiNoteOff:
         midi_event_list.push_event({
@@ -814,10 +824,25 @@ void Track::process_track_messages(double time) {
             .velocity = msg.midi_note_on.velocity,
           },
         });
-        Log::debug("MidiNoteOff: {} {}", msg.midi_note_off.key, time);
         break;
       default: break;
     }
+  }
+
+  // Apply coalesced latest values even if their queue messages were
+  // dropped because the queue was full (see track.h).
+  if (pending_volume_dirty.exchange(false, std::memory_order_acquire))
+    param_queue.push_back_value(0, TrackParameter_Volume, (double)pending_volume.load(std::memory_order_relaxed));
+  if (pending_pan_dirty.exchange(false, std::memory_order_acquire))
+    param_queue.push_back_value(0, TrackParameter_Pan, (double)pending_pan.load(std::memory_order_relaxed));
+  if (pending_mute_dirty.exchange(false, std::memory_order_acquire))
+    param_queue.push_back_value(0, TrackParameter_Mute, (double)pending_mute.load(std::memory_order_relaxed));
+  if (pending_plugin_edit_dirty.exchange(false, std::memory_order_acquire)) {
+    PluginInterface* plugin = pending_plugin_edit_plugin.load(std::memory_order_relaxed);
+    if (plugin != nullptr && plugin == plugin_instance)
+      plugin->transfer_param(
+          pending_plugin_edit_id.load(std::memory_order_relaxed),
+          pending_plugin_edit_value.load(std::memory_order_relaxed));
   }
 }
 
@@ -833,6 +858,10 @@ Track::plugin_perform_edit(void* userdata, PluginInterface* plugin, uint32_t par
   Track* track = (Track*)userdata;
   if (track == nullptr || plugin == nullptr || (plugin != track->plugin_instance && plugin != track->pending_plugin_instance))
     return PluginResult::Failed;
+  track->pending_plugin_edit_plugin.store(plugin, std::memory_order_relaxed);
+  track->pending_plugin_edit_id.store(param_id, std::memory_order_relaxed);
+  track->pending_plugin_edit_value.store(normalized_value, std::memory_order_relaxed);
+  track->pending_plugin_edit_dirty.store(true, std::memory_order_release);
   track->track_msg_queue.push({
     .type = TrackMessage::PluginParamChange,
     .plugin_param_change = {

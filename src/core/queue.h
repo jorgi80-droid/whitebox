@@ -126,31 +126,50 @@ struct RingBuffer {
   uint32_t size_{};
   T* data_{};
 
-  RingBuffer(uint32_t capacity) : capacity_{ capacity } {
-    data_ = (T*)std::malloc(sizeof(T) * capacity_);
-    assert(data_ && "Cannot allocate ring buffer");
+  explicit RingBuffer(uint32_t capacity) : capacity_{ capacity } {
+    if (capacity_ > 0)
+      data_ = (T*)std::malloc(sizeof(T) * capacity_);
   }
 
-  void push(const T& value) {
+  ~RingBuffer() {
+    std::free(data_);
+  }
+
+  RingBuffer(const RingBuffer&) = delete;
+  RingBuffer& operator=(const RingBuffer&) = delete;
+
+  bool push(const T& value) {
+    if (data_ == nullptr || size_ >= capacity_)
+      return false;
     data_[write_pos_] = value;
     write_pos_ = (write_pos_ + 1) % capacity_;
     size_++;
+    return true;
   }
 
-  T* pop(const T& value) {
-    uint32_t current_pos = read_pos_;
+  bool pop(T& value) {
+    if (data_ == nullptr || size_ == 0)
+      return false;
+    value = data_[read_pos_];
     read_pos_ = (read_pos_ + 1) % capacity_;
-    size_++;
-    return data_[current_pos];
+    size_--;
+    return true;
   }
 };
 
+// Single-producer / single-consumer ring buffer for UI -> audio
+// messages. push() NEVER blocks: when the queue is full the value is
+// dropped and counted, because a producer spinning here can hang the
+// UI (or a plugin editor thread) forever if the audio thread stops
+// consuming. Callers that must not lose the final value (track
+// parameters) keep a coalesced pending copy, see Track.
 template<Trivial T>
 struct ConcurrentRingBuffer {
   static constexpr auto cache_size_ = 64;
 
   alignas(cache_size_) std::atomic<uint32_t> write_pos_{};
   alignas(cache_size_) std::atomic<uint32_t> read_pos_{};
+  alignas(cache_size_) std::atomic<uint64_t> dropped_{};
   T* data_{};
   uint32_t capacity_{};
 
@@ -159,35 +178,59 @@ struct ConcurrentRingBuffer {
       std::free(data_);
   }
 
-  // Not thread-safe
-  void set_capacity(size_t capacity) {
+  ConcurrentRingBuffer() = default;
+  ConcurrentRingBuffer(const ConcurrentRingBuffer&) = delete;
+  ConcurrentRingBuffer& operator=(const ConcurrentRingBuffer&) = delete;
+
+  // Not thread-safe: call only while neither producer nor consumer
+  // is running (construction / audio stopped). Capacity is the
+  // storage size; usable slots are capacity - 1 so full and empty
+  // stay distinguishable. Invalid or unallocatable capacities are
+  // rejected without touching the previous storage, and positions
+  // always restart at zero so a resize cannot leave stale indices
+  // pointing outside the new allocation.
+  bool set_capacity(size_t capacity) {
+    if (capacity < 2 || capacity > 0xFFFFFFFFull)
+      return false;
     T* new_data = (T*)std::malloc(sizeof(T) * capacity);
-    assert(new_data != nullptr && "Cannot allocate memory");
-    if (data_)
-      std::free(data_);
+    if (new_data == nullptr)
+      return false;
+    std::free(data_);
     data_ = new_data;
-    capacity_ = capacity;
+    capacity_ = (uint32_t)capacity;
+    write_pos_.store(0, std::memory_order_relaxed);
+    read_pos_.store(0, std::memory_order_relaxed);
+    dropped_.store(0, std::memory_order_relaxed);
+    return true;
   }
 
   inline bool try_push(const T& value) {
+    if (data_ == nullptr || capacity_ < 2) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
     uint32_t write_pos = write_pos_.load(std::memory_order_relaxed);
     uint32_t read_pos = read_pos_.load(std::memory_order_acquire);
     uint32_t next_write_pos = (write_pos + 1) % capacity_;
 
-    if (next_write_pos == read_pos)
+    if (next_write_pos == read_pos) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
       return false;
+    }
 
     data_[write_pos] = value;
     write_pos_.store(next_write_pos, std::memory_order_release);
     return true;
   }
 
-  inline void push(const T& value) {
-    while (!try_push(value))
-      std::this_thread::yield();
+  // Non-blocking by design (see above). Returns false when dropped.
+  inline bool push(const T& value) {
+    return try_push(value);
   }
 
   inline bool pop(T& value) {
+    if (data_ == nullptr || capacity_ < 2)
+      return false;
     uint32_t write_pos = write_pos_.load(std::memory_order_acquire);
     uint32_t read_pos = read_pos_.load(std::memory_order_relaxed);
 
@@ -198,6 +241,10 @@ struct ConcurrentRingBuffer {
     read_pos = (read_pos + 1) % capacity_;
     read_pos_.store(read_pos, std::memory_order_release);
     return true;
+  }
+
+  inline uint64_t dropped_count() const {
+    return dropped_.load(std::memory_order_relaxed);
   }
 };
 

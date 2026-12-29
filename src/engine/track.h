@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -133,6 +134,23 @@ struct Track {
   TrackParameterState parameter_state{};     // Audio-side state
   dsp::ParamQueue param_queue;
   ConcurrentRingBuffer<TrackMessage> track_msg_queue;
+
+  // Coalesced latest parameter values. The message queue is
+  // non-blocking and drops when full; these pending copies guarantee
+  // the final volume/pan/mute and the last plugin edit still reach
+  // the audio thread on the next block. Writers store the value
+  // first, then set the dirty flag with release; the audio thread
+  // exchanges the flag with acquire before loading the value.
+  std::atomic<float> pending_volume{ 1.0f };
+  std::atomic<float> pending_pan{ 0.0f };
+  std::atomic<float> pending_mute{ 0.0f };
+  std::atomic_bool pending_volume_dirty{ false };
+  std::atomic_bool pending_pan_dirty{ false };
+  std::atomic_bool pending_mute_dirty{ false };
+  std::atomic<PluginInterface*> pending_plugin_edit_plugin{ nullptr };
+  std::atomic<uint32_t> pending_plugin_edit_id{ 0 };
+  std::atomic<double> pending_plugin_edit_value{ 0.0 };
+  std::atomic_bool pending_plugin_edit_dirty{ false };
 
   Track();
   Track(const std::string& name, const Color& color, float height, bool shown, const TrackParameterState& track_param);

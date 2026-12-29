@@ -64,6 +64,10 @@ void Engine::set_audio_channel_config(
     uint32_t output_channels,
     uint32_t buffer_size,
     uint32_t sample_rate) {
+  // Resize of mixing/effect buffers must not race Engine::process();
+  // callers normally stop audio first, the lock makes that a
+  // guarantee instead of a convention.
+  std::unique_lock lock(editor_lock);
   num_input_channels = input_channels;
   num_output_channels = output_channels;
   audio_buffer_size = buffer_size;
@@ -121,6 +125,8 @@ void Engine::record() {
   if (recording && playing)
     return;
   if (track_input_groups.size() != 0) {
+    if (recorder_thread.joinable())
+      recorder_thread.join();
     recorder_queue.start(AudioFormat::F32, audio_record_buffer_size / 4, track_input_groups);
     recorder_thread = std::thread(recorder_thread_runner_, this);
   }
@@ -165,12 +171,21 @@ void Engine::stop_record() {
 }
 
 void Engine::arm_track_recording(uint32_t slot, bool armed) {
+  std::unique_lock lock(editor_lock);
+  if (slot >= tracks.size())
+    return;
   Track* track = tracks[slot];
-  set_track_input(slot, track->input.type, track->input.index, armed);
+  set_track_input_locked_(slot, track->input.type, track->input.index, armed);
 }
 
 void Engine::set_track_input(uint32_t slot, TrackInputType type, uint32_t index, bool armed) {
-  assert(slot < tracks.size());
+  std::unique_lock lock(editor_lock);
+  set_track_input_locked_(slot, type, index, armed);
+}
+
+void Engine::set_track_input_locked_(uint32_t slot, TrackInputType type, uint32_t index, bool armed) {
+  if (slot >= tracks.size())
+    return;
   Track* track = tracks[slot];
   uint32_t new_input = TrackInput{ type, index }.as_packed_u32();
   uint32_t old_input = track->input.as_packed_u32();
@@ -238,7 +253,7 @@ void Engine::delete_track(uint32_t slot) {
   if (slot < tracks.size()) {
     track = tracks[slot];
     if (track->input.type != TrackInputType::None)
-      set_track_input(slot, TrackInputType::None, 0, false);
+      set_track_input_locked_(slot, TrackInputType::None, 0, false);
     tracks.erase(tracks.begin() + slot);
   }
   editor_lock.unlock();
@@ -252,7 +267,12 @@ void Engine::delete_track(uint32_t slot) {
 }
 
 void Engine::delete_track(uint32_t first_slot, uint32_t count) {
-  TrackDeleteRange range = normalize_track_delete_range((uint32_t)tracks.size(), first_slot, count);
+  uint32_t track_count;
+  {
+    std::unique_lock lock(editor_lock);
+    track_count = (uint32_t)tracks.size();
+  }
+  TrackDeleteRange range = normalize_track_delete_range(track_count, first_slot, count);
   // Each single delete shifts the following tracks down into first_slot.
   for (uint32_t i = 0; i < range.count; i++)
     delete_track(range.first);
@@ -263,6 +283,8 @@ void Engine::move_track(uint32_t from_slot, uint32_t to_slot) {
     return;
 
   std::unique_lock lock(editor_lock);
+  if (from_slot >= tracks.size() || to_slot >= tracks.size())
+    return;
   Track* tmp = tracks[from_slot];
 
   if (from_slot < to_slot) {
@@ -277,6 +299,9 @@ void Engine::move_track(uint32_t from_slot, uint32_t to_slot) {
 }
 
 void Engine::solo_track(uint32_t slot) {
+  std::unique_lock lock(editor_lock);
+  if (slot >= tracks.size())
+    return;
   bool mute = false;
   if (tracks[slot]->ui_parameter_state.solo) {
     tracks[slot]->ui_parameter_state.solo = false;
@@ -1621,6 +1646,7 @@ void Engine::delete_plugin_from_track(Track* track) {
 }
 
 double Engine::get_song_length() const {
+  std::unique_lock lock(editor_lock);
   double max_length = std::numeric_limits<double>::min();
   for (auto track : tracks) {
     if (!track->clips.empty()) {
@@ -1637,7 +1663,14 @@ void Engine::update_audio_visualization(float frame_rate) {
   // Deferred plugin restart requests (restartComponent) are applied
   // here on the UI thread, under the lock the audio thread holds
   // while processing, never inside the plugin's own callback.
-  for (auto track : tracks) {
+  // Snapshot the track list under the lock first: iterating the
+  // vector unlocked races add/delete/clear on other UI paths.
+  std::vector<Track*> track_snapshot;
+  {
+    std::unique_lock lock(editor_lock);
+    track_snapshot = tracks;
+  }
+  for (auto track : track_snapshot) {
     PluginInterface* plugin = track->plugin_instance;
     if (plugin != nullptr && plugin->pending_restart_flags.load(std::memory_order_acquire) != 0) {
       editor_lock.lock();
@@ -1654,7 +1687,7 @@ void Engine::update_audio_visualization(float frame_rate) {
   double frame_rate_sec = 1.0 / (double)frame_rate;
   double buffer_duration_sec = audio_buffer_duration_ms / 1000.0;
   double speed = (double)frame_rate * std::max(frame_rate_sec, buffer_duration_sec);
-  for (auto track : tracks) {
+  for (auto track : track_snapshot) {
     for (auto& vu_channel : track->level_meter) {
       vu_channel.update(frame_rate, (float)(speed * 0.1));
     }
@@ -1663,6 +1696,10 @@ void Engine::update_audio_visualization(float frame_rate) {
 
 void Engine::process(const AudioBuffer<float>& input_buffer, AudioBuffer<float>& output_buffer, double sample_rate) {
   ScopedPerformanceCounter counter;
+  if (sample_rate <= 0.0 || beat_duration.load(std::memory_order_relaxed) <= 0.0) {
+    output_buffer.clear();
+    return;
+  }
   double buffer_duration = (double)output_buffer.n_samples / sample_rate;
   double current_beat_duration = beat_duration.load(std::memory_order_relaxed);
   double current_playhead_position = playhead;
@@ -1672,7 +1709,16 @@ void Engine::process(const AudioBuffer<float>& input_buffer, AudioBuffer<float>&
   double inv_ppq = 1.0 / ppq;
   bool currently_playing = playing.load(std::memory_order_relaxed);
 
-  editor_lock.lock();
+  // Realtime rule: never spin waiting for an editor. If a structural
+  // edit holds the lock, drop this block as silence and count it;
+  // the next block resumes. Holding the lock for the block itself
+  // is what makes unpublished-then-deleted tracks safe without a
+  // refcount/epoch scheme, so the hold stays, the wait goes.
+  if (!editor_lock.try_lock()) {
+    dropped_process_blocks.fetch_add(1, std::memory_order_relaxed);
+    output_buffer.clear();
+    return;
+  }
 
   for (uint32_t i = 0; i < tracks.size(); i++) {
     auto track = tracks[i];
@@ -1712,6 +1758,27 @@ void Engine::process(const AudioBuffer<float>& input_buffer, AudioBuffer<float>&
 
   // output_buffer.mix(input_buffer);
 
+  if (currently_playing && track_input_groups.size() != 0 && recording) {
+    // Non-blocking: a full record queue drops this block and counts
+    // the dropped frames instead of stalling the audio thread
+    // waiting for the recorder thread.
+    if (recorder_queue.begin_write(audio_buffer_size)) {
+      for (uint32_t i = 0; i < track_input_groups.size(); i++) {
+        TrackInput input = TrackInput::from_packed_u32(track_input_groups[i].input);
+        switch (input.type) {
+          case TrackInputType::ExternalStereo: recorder_queue.write(i, input.index * 2, 2, input_buffer); break;
+          case TrackInputType::ExternalMono: recorder_queue.write(i, input.index, 1, input_buffer); break;
+          default: break;
+        }
+      }
+      recorder_queue.end_write();
+    }
+  }
+
+  editor_lock.unlock();
+
+  // Output buffer is owned by the audio caller, so clipping it does
+  // not need the editor lock; keeping it outside shortens the hold.
   for (uint32_t i = 0; i < output_buffer.n_channels; i++) {
     float* channel = output_buffer.get_write_pointer(i);
     for (uint32_t j = 0; j < output_buffer.n_samples; j++) {
@@ -1722,21 +1789,6 @@ void Engine::process(const AudioBuffer<float>& input_buffer, AudioBuffer<float>&
       }
     }
   }
-
-  if (currently_playing && track_input_groups.size() != 0 && recording) {
-    recorder_queue.begin_write(audio_buffer_size);
-    for (uint32_t i = 0; i < track_input_groups.size(); i++) {
-      TrackInput input = TrackInput::from_packed_u32(track_input_groups[i].input);
-      switch (input.type) {
-        case TrackInputType::ExternalStereo: recorder_queue.write(i, input.index * 2, 2, input_buffer); break;
-        case TrackInputType::ExternalMono: recorder_queue.write(i, input.index, 1, input_buffer); break;
-        default: WB_UNREACHABLE();
-      }
-    }
-    recorder_queue.end_write();
-  }
-
-  editor_lock.unlock();
 
   perf_measurer.update(tm_ticks_to_ms(counter.duration()), audio_buffer_duration_ms);
 }

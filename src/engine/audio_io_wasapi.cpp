@@ -629,7 +629,7 @@ void AudioIOWASAPI::audio_thread_runner(AudioIOWASAPI* instance, AudioThreadPrio
   IAudioClient* output_client = instance->output.client;
   Engine* engine = instance->current_engine;
 
-#ifndef _NDEBUG
+#ifndef NDEBUG
   SetThreadDescription(GetCurrentThread(), L"Whitebox Audio Thread");
 #endif
 
@@ -661,7 +661,12 @@ void AudioIOWASAPI::audio_thread_runner(AudioIOWASAPI* instance, AudioThreadPrio
   uint32_t input_buffer_read_pos = 0;
   uint32_t input_buffer_write_pos = 0;
   uint32_t input_buffer_size = 0;
-  assert(input_queue_buffer != nullptr && "Cannot allocate buffer for audio buffer queue");
+  if (input_queue_buffer == nullptr) {
+    // Allocation failure is handled before the streams start, not
+    // asserted on the realtime thread in Release.
+    Log::error("Cannot allocate buffer for audio buffer queue");
+    return;
+  }
 
   input_client->Start();
   output_client->Start();
@@ -676,7 +681,9 @@ void AudioIOWASAPI::audio_thread_runner(AudioIOWASAPI* instance, AudioThreadPrio
   HRESULT hr = 0;
   render->GetBuffer(maximum_output_buffer_size, &prefill);
   render->ReleaseBuffer(maximum_output_buffer_size, AUDCLNT_BUFFERFLAGS_SILENT);
-  assert(instance->input_stream_format == AudioFormat::F32);
+  // No format assert here: deinterleave_samples_from() converts the
+  // negotiated input format, and an assert would vanish in Release
+  // while the processing continued anyway.
 
   while (instance->running.load(std::memory_order_relaxed)) {
     // Read queued samples
