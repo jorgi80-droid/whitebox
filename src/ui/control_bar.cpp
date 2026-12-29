@@ -270,8 +270,9 @@ void main_control_bar() {
     g_cmd_manager.reset(true);
     auto result = read_project_file(*open_file_path, g_engine, g_sample_table, g_midi_table, g_timeline);
     if (result != ProjectFileResult::Ok) {
-      Log::error("Failed to open project {}", (uint32_t)result);
-      assert(false);
+      // A corrupt/incompatible file is user input, not a programmer
+      // error: log and continue with the (cleared) empty project.
+      Log::error("Failed to open project {} (result {})", open_file_path->string(), (uint32_t)result);
     }
     g_timeline.recalculate_song_length();
     g_timeline.redraw_screen();
@@ -284,10 +285,10 @@ void main_control_bar() {
     shutdown_audio_io();
     auto result = write_project_file(*save_file_path, g_engine, g_sample_table, g_midi_table, g_timeline);
     if (result != ProjectFileResult::Ok) {
-      Log::error("Failed to open project {}", (uint32_t)result);
-      assert(false);
+      Log::error("Failed to save project {} (result {})", save_file_path->string(), (uint32_t)result);
+    } else {
+      g_cmd_manager.is_modified = false;
     }
-    g_cmd_manager.is_modified = false;
     start_audio_engine();
   }
 }

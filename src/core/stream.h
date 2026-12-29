@@ -41,23 +41,42 @@ inline uint32_t io_read_bytes(R& r, std::byte* data, size_t size) {
   return r.read(data, size);
 }
 
+// Upper bound for a length-prefixed string read from untrusted input
+// (plugin DB). Names/vendors/paths are far below this; a larger length
+// is corruption, not an allocation request.
+inline constexpr uint32_t io_max_string_size = 1024 * 1024;
+
 template<IOReader R, typename T>
   requires NumericalType<T> || DynamicArrayContainer<T> || std::is_enum_v<T>
 inline uint32_t io_read(R& r, T* value) {
   if constexpr (NumericalType<T>) {
+    *value = T{};
     return r.read(value, sizeof(T));
   } else if constexpr (std::is_enum_v<T>) {
+    *value = T{};
     return r.read(value, sizeof(std::underlying_type_t<T>));
   } else if constexpr (ContinuousArrayContainer<T>) {
-    uint32_t size;
+    uint32_t size = 0;
     uint32_t num_size_read = r.read(&size, sizeof(uint32_t));
-    if (size == 0)
+    if (num_size_read != sizeof(uint32_t)) {
+      value->clear();
+      return 0;
+    }
+    if (size > io_max_string_size) {
+      value->clear();
+      return 0;
+    }
+    if (size == 0) {
+      value->clear();
       return num_size_read;
+    }
     value->resize(size);
     uint32_t byte_size = size * sizeof(typename T::value_type);
     uint32_t num_data_read = r.read(value->data(), byte_size);
-    if (num_data_read < byte_size)
+    if (num_data_read < byte_size) {
+      value->clear();
       return 0;
+    }
     return num_size_read + num_data_read;
   }
   return 0;
@@ -81,7 +100,9 @@ inline uint32_t io_write(W& w, const T& value) {
   } else if constexpr (std::is_enum_v<T>) {
     return w.write(&value, sizeof(std::underlying_type_t<T>));
   } else if constexpr (ContinuousArrayContainer<T>) {
-    uint32_t size = value.size();
+    if (value.size() > io_max_string_size)
+      return 0;
+    uint32_t size = (uint32_t)value.size();
     uint32_t num_size_written = w.write(&size, sizeof(uint32_t));
     if (size == 0)
       return num_size_written;

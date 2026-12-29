@@ -13,6 +13,78 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 00:34 WIB — P0 WB-002/WB-006: validasi project file dan plugin DB
+
+Basis: master `e332aad`. Tetap C++, master fork saja.
+
+### Diperbaiki
+
+- WB-002 `src/core/serdes.h`: MsgpackReader menangkap exception
+  unpack (file garbage sebelumnya terminate), menolak input kosong,
+  trailing garbage, dan input >256 MiB. `array_get`/`map_find` pada
+  tipe salah atau indeks di luar batas mengembalikan nil, bukan
+  assert/union read. `as_number` tanda diperbaiki (POSITIVE_INTEGER
+  via.u64, NEGATIVE_INTEGER via.i64; -5 sebelumnya jadi ~1,8e19
+  sebagai double), nilai di luar rentang di-clamp, non-finite jadi
+  default, dan `is_num` kini mencakup FLOAT32.
+- WB-002 `src/engine/project_validate.h` (baru) +
+  `src/engine/project.cpp`: seluruh pohon project divalidasi sebelum
+  engine disentuh — key `wbpr`, versi format 1 (versi asing =
+  ErrIncompatibleVersion), tipe/rentang field, batas jumlah
+  sample/MIDI/note/track/clip, `asset_id` audio/MIDI di dalam tabel,
+  clip type dikenal. Load mengecek null Track/Clip/MIDI asset,
+  membangun track lokal lalu menerbitkan utuh, tidak meninggalkan
+  nullptr hole, sample/MIDI hilang jadi placeholder dengan indeks
+  tetap dan clip kosong, note MIDI invalid diskip kompak (key
+  0-132, velocity 0-1, waktu valid, flags dikenal, flag privat
+  dibuang). Format lama versi 1 yang valid tetap terbaca.
+- WB-002 `src/ui/control_bar.cpp`: membuka file rusak tidak lagi
+  `assert(false)`; error dilog dan aplikasi lanjut. Save gagal tidak
+  lagi menandai project bersih.
+- WB-006 `src/plughost/plugin_info_codec.h` (baru),
+  `src/plughost/plugin_manager.cpp/.h`, `src/plughost/vst3host.cpp`,
+  `src/core/stream.h`, `src/core/byte_buffer.h`: decode record DB
+  v1 jadi bool yang menolak kosong/terpotong/garbage, versi asing,
+  format asing, length string >1 MiB, dan trailing byte, tanpa
+  mengubah output saat gagal; PluginInfo punya default initializer.
+  Semua pemanggil DB menangani gagal buka (tidak null-deref),
+  status Get dicek, fetch melewati key bukan 16 byte dan entri
+  rusak, update menolak descriptor/format tidak valid, notify
+  hanya saat sukses, descriptor VST3 bukan 16 byte ditolak.
+  Format record DB tidak berubah, DB lama tetap valid.
+- `CMakeLists.txt`: daftarkan dua header baru.
+
+### Ditambah
+
+- `test/test_project.cpp` ditulis ulang (sebelumnya kosong/TODO):
+  msgpack garbage/terpotong/trailing, project tanpa wbpr, versi
+  asing, asset_id audio/MIDI di luar batas, clip type asing, note
+  invalid per baris, codec DB roundtrip dan semua truncasi record.
+
+### Verifikasi
+
+- Baseline sebelum fix (harness terisolasi, ASan+UBSan): byte garbage
+  msgpack terminate lewat exception tak tertangkap; `array_get`
+  pada integer UB; -5 terbaca 1,8e19 sebagai double.
+- Sesudah fix: compile terisolasi ASan+UBSan
+  `test/catch_amalgamated.cpp + test/test_project.cpp` lulus:
+  **144 assertions dalam 4 test cases, semua passed**. Test lama
+  vector/queue tetap lulus: **267 assertions dalam 9 test cases**.
+- Build penuh CMake, jalur LevelDB nyata, dan Windows Camila
+  (build MSVC, buka project valid/rusak, scan/buka plugin) belum
+  terverifikasi; dependensi CPM/VST3 SDK/LevelDB tidak tersedia
+  terpasang di mesin ini.
+
+### Masih open sesudah ronde ini
+
+WB-005, WB-007, WB-008, WB-009 (sebagian), WB-010, WB-011
+(sebagian), WB-012 s/d WB-019. Detail di `BUGS.md`.
+
+Langkah P0 berikutnya yang disarankan: WB-009 save atomik, lalu
+WB-008 siklus hidup plugin, terakhir WB-005/WB-007 threading.
+
+---
+
 ## 2026-12-30 00:18 WIB — Ronde pertama P0: log repo, urutan plugin, container
 
 Basis: master `5eb0fa2`. Tetap C++, bukan refactor, bukan Rust.

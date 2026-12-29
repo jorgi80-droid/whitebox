@@ -53,7 +53,8 @@ struct ByteBuffer {
   inline void reserve(size_t n) {
     if (n > capacity_) {
       std::byte* new_buffer = (std::byte*)std::malloc(n);
-      assert(new_buffer && "Cannot reserve buffer");
+      if (!new_buffer)
+        return;  // keep the old buffer; write() checks capacity
       if (buffer) {
         std::memcpy(new_buffer, buffer, position_);
         if (managed_)
@@ -78,6 +79,8 @@ struct ByteBuffer {
     size_t next_write_pos = position_ + write_size;
     if (next_write_pos > capacity_)
       reserve(next_write_pos + (256 - (next_write_pos & 255)));
+    if (next_write_pos > capacity_)
+      return 0;  // allocation failed above
     std::byte* ptr = buffer + position_;
     std::memcpy(ptr, src, write_size);
     position_ = next_write_pos;
@@ -87,6 +90,9 @@ struct ByteBuffer {
 
   inline size_t position() const {
     return position_;
+  }
+  inline size_t size() const {
+    return size_;
   }
   inline std::byte* data() {
     return buffer;

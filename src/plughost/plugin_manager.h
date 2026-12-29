@@ -19,15 +19,15 @@ struct PluginFlags {
 };
 
 struct PluginInfo {
-    uint8_t uid[16]; // or plugin DB key
-    uint32_t structure_version;
+    uint8_t uid[16]{}; // or plugin DB key
+    uint32_t structure_version = 0;
     std::string descriptor_id; // ID used by 3rd-party plugin, unused in whitebox native plugin
     std::string name;
     std::string vendor;
     std::string version;
     std::string path;
-    uint32_t flags;
-    PluginFormat format;
+    uint32_t flags = 0;
+    PluginFormat format = PluginFormat::Native;
 };
 
 using PluginFetchFn = void (*)(void* userdata, PluginInfo&& info);

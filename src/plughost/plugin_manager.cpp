@@ -5,6 +5,7 @@
 #include <leveldb/write_batch.h>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <ranges>
 
@@ -14,6 +15,7 @@
 #include "core/stream.h"
 #include "extern/xxhash.h"
 #include "path_def.h"
+#include "plugin_info_codec.h"
 #include "vst3host.h"
 
 namespace ldb = leveldb;
@@ -36,37 +38,6 @@ static void notify_update_listeners() {
   }
 }
 
-static void decode_plugin_info(ByteBuffer& buffer, PluginInfo* info) {
-  info->descriptor_id.resize(sizeof(VST3::UID::TUID));
-  io_read(buffer, &info->structure_version);
-  io_read_bytes(buffer, (std::byte*)info->descriptor_id.data(), sizeof(VST3::UID::TUID));
-  io_read(buffer, &info->name);
-  io_read(buffer, &info->vendor);
-  io_read(buffer, &info->version);
-  io_read(buffer, &info->path);
-  io_read(buffer, &info->flags);
-  io_read(buffer, &info->format);
-}
-
-static void encode_plugin_info(
-    ByteBuffer& buffer,
-    const VST3::UID& descriptor_id,
-    const std::string& name,
-    const std::string& vendor,
-    const std::string& version,
-    const std::string& path,
-    uint32_t flags,
-    PluginFormat format) {
-  io_write(buffer, plugin_info_version);
-  io_write_bytes(buffer, (std::byte*)descriptor_id.data(), sizeof(VST3::UID::TUID));
-  io_write(buffer, name);
-  io_write(buffer, vendor);
-  io_write(buffer, version);
-  io_write(buffer, path);
-  io_write(buffer, flags);
-  io_write(buffer, format);
-}
-
 static ldb::DB* open_plugin_db() {
   ldb::DB* db;
   ldb::Options options;
@@ -74,16 +45,18 @@ static ldb::DB* open_plugin_db() {
   options.create_if_missing = true;
   ldb::Status status = ldb::DB::Open(options, plugin_db_path, &db);
   if (!status.ok()) {
-    Log::error("Cannot create plugin database {}", status.ToString());
-    assert(false);
+    // Locked by another instance, corrupt, or unwritable: callers
+    // handle nullptr, this must never abort the app.
+    Log::error("Cannot open plugin database: {}", status.ToString());
     return nullptr;
   }
   return db;
 }
 
-static void scan_vst3_plugins() {
+static bool scan_vst3_plugins() {
   ldb::DB* db = open_plugin_db();
-  assert(db != nullptr);
+  if (db == nullptr)
+    return false;
 
   Log::debug("Begin scanning VST3 plugins");
 
@@ -135,7 +108,8 @@ static void scan_vst3_plugins() {
 
       value_buf.reset();
       encode_plugin_info(
-          value_buf, id, class_info.name(), class_info.vendor(), class_info.version(), path, flags, PluginFormat::VST3);
+          value_buf, std::string_view((const char*)id.data(), sizeof(VST3::UID::TUID)),
+          class_info.name(), class_info.vendor(), class_info.version(), path, flags, PluginFormat::VST3);
       std::memcpy(key, &hash, sizeof(XXH128_hash_t));
       batch.Put(ldb::Slice(key, sizeof(XXH128_hash_t)), ldb::Slice((char*)value_buf.data(), value_buf.position()));
 
@@ -162,6 +136,7 @@ static void scan_vst3_plugins() {
   Log::debug("Completed scanning of VST3 plugin");
 
   delete db;
+  return status.ok();
 }
 
 void pm_add_plugin_db_update_listener(void* userdata, PluginDBUpdateListenerFn fn) {
@@ -170,113 +145,161 @@ void pm_add_plugin_db_update_listener(void* userdata, PluginDBUpdateListenerFn f
 
 void pm_fetch_registered_plugins(const std::string& name_search, void* userdata, PluginFetchFn fn) {
   ldb::DB* db = open_plugin_db();
-  assert(db != nullptr);
+  if (db == nullptr)
+    return;
 
   ldb::ReadOptions read_options;
   read_options.fill_cache = false;
 
   ldb::Iterator* iter = db->NewIterator(read_options);
-  assert(iter != nullptr);
-
-  PluginInfo info;
-  if (name_search.size() != 0) {
-    auto search_lowercase = name_search | std::views::transform([](char ch) { return std::tolower(ch); });
-    const std::boyer_moore_horspool_searcher searcher(search_lowercase.begin(), search_lowercase.end());
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      ldb::Slice key = iter->key();
-      ldb::Slice value = iter->value();
-      ByteBuffer buffer((std::byte*)value.data(), value.size(), false);
-      decode_plugin_info(buffer, &info);
-      auto name_lowercase = info.name | std::views::transform([](char ch) { return std::tolower(ch); });
-      if (std::search(name_lowercase.begin(), name_lowercase.end(), searcher) != name_lowercase.end()) {
-        std::memcpy(info.uid, key.data(), 16);
-        fn(userdata, std::move(info));
-      }
-    }
-  } else {
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      ldb::Slice key = iter->key();
-      ldb::Slice value = iter->value();
-      ByteBuffer buffer((std::byte*)value.data(), value.size(), false);
-      decode_plugin_info(buffer, &info);
-      std::memcpy(info.uid, key.data(), 16);
-      fn(userdata, std::move(info));
-    }
+  if (iter == nullptr) {
+    Log::error("Cannot iterate plugin database");
+    delete db;
+    return;
   }
+
+  auto to_lower = [](char ch) { return (char)std::tolower((unsigned char)ch); };
+  std::string search_lowercase;
+  search_lowercase.resize(name_search.size());
+  std::transform(name_search.begin(), name_search.end(), search_lowercase.begin(), to_lower);
+  const std::boyer_moore_horspool_searcher searcher(search_lowercase.begin(), search_lowercase.end());
+
+  uint32_t skipped = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    ldb::Slice key = iter->key();
+    ldb::Slice value = iter->value();
+    if (key.size() != sizeof(PluginUID)) {
+      skipped++;
+      continue;
+    }
+    PluginInfo info;
+    std::memcpy(info.uid, key.data(), sizeof(PluginUID));
+    ByteBuffer buffer((std::byte*)value.data(), value.size(), false);
+    if (!decode_plugin_info(buffer, &info)) {
+      skipped++;
+      continue;
+    }
+    if (!search_lowercase.empty()) {
+      std::string name_lowercase;
+      name_lowercase.resize(info.name.size());
+      std::transform(info.name.begin(), info.name.end(), name_lowercase.begin(), to_lower);
+      if (std::search(name_lowercase.begin(), name_lowercase.end(), searcher) == name_lowercase.end())
+        continue;
+    }
+    fn(userdata, std::move(info));
+  }
+  if (!iter->status().ok())
+    Log::error("Plugin database iteration failed: {}", iter->status().ToString());
+  if (skipped > 0)
+    Log::warn("Skipped {} corrupt plugin database entr{}", skipped, skipped == 1 ? "y" : "ies");
 
   delete iter;
   delete db;
 }
 
 void pm_update_plugin_info(const PluginInfo& info) {
+  if (info.descriptor_id.size() != plugin_descriptor_id_size) {
+    Log::error("Refusing to update plugin info with descriptor size {}", info.descriptor_id.size());
+    return;
+  }
+  if (info.format != PluginFormat::Native && info.format != PluginFormat::VST3) {
+    Log::error("Refusing to update plugin info with unknown format {}", (uint32_t)info.format);
+    return;
+  }
   ldb::DB* db = open_plugin_db();
-  assert(db != nullptr);
+  if (db == nullptr)
+    return;
 
   ByteBuffer buffer;
-  VST3::UID id = VST3::UID::fromTUID(info.descriptor_id.data());
-  encode_plugin_info(buffer, id, info.name, info.vendor, info.version, info.path, info.flags, info.format);
-  auto status = db->Put({}, ldb::Slice((char*)info.uid, 16), ldb::Slice((char*)buffer.data(), buffer.position()));
+  encode_plugin_info(buffer, info.descriptor_id, info.name, info.vendor, info.version, info.path, info.flags, info.format);
+  auto status = db->Put({}, ldb::Slice((char*)info.uid, sizeof(PluginUID)), ldb::Slice((char*)buffer.data(), buffer.position()));
+  delete db;
   if (!status.ok()) {
     Log::error("Cannot write plugin data into the database");
     Log::error("Reason: {}", status.ToString());
+    return;
   }
-
-  delete db;
   notify_update_listeners();
 }
 
 void pm_delete_plugin(uint8_t plugin_uid[16]) {
+  if (plugin_uid == nullptr)
+    return;
   ldb::DB* db = open_plugin_db();
-  assert(db != nullptr);
+  if (db == nullptr)
+    return;
 
-  ldb::Slice key((char*)plugin_uid, 16);
+  ldb::Slice key((char*)plugin_uid, sizeof(PluginUID));
   auto status = db->Delete({}, key);
+  delete db;
   if (!status.ok()) {
     Log::error("Cannot delete plugin data from the database");
     Log::error("Reason: {}", status.ToString());
+    return;
   }
-
-  delete db;
   notify_update_listeners();
 }
 
 void pm_scan_plugins() {
-  scan_vst3_plugins();
+  bool ok = scan_vst3_plugins();
   // scan_XX_plugins...
-  notify_update_listeners();
+  if (ok)
+    notify_update_listeners();
   Log::info("Plugin scan complete!");
 }
 
 PluginInterface* pm_open_plugin(PluginUID uid) {
+  if (uid == nullptr)
+    return nullptr;
   ldb::DB* db = open_plugin_db();
-  assert(db != nullptr);
+  if (db == nullptr)
+    return nullptr;
   defer(delete db);
 
   ldb::ReadOptions read_options;
   read_options.fill_cache = false;
 
   std::string bytes;
-  db->Get(read_options, ldb::Slice((char*)uid, sizeof(PluginUID)), &bytes);
+  ldb::Status status = db->Get(read_options, ldb::Slice((char*)uid, sizeof(PluginUID)), &bytes);
+  if (!status.ok()) {
+    if (status.IsNotFound())
+      Log::error("Plugin not found in database");
+    else
+      Log::error("Cannot read plugin from database: {}", status.ToString());
+    return nullptr;
+  }
 
-  ByteBuffer buffer((std::byte*)bytes.data(), bytes.size(), false);
   PluginInfo plugin_info;
-  decode_plugin_info(buffer, &plugin_info);
+  std::memcpy(plugin_info.uid, uid, sizeof(PluginUID));
+  ByteBuffer buffer((std::byte*)bytes.data(), bytes.size(), false);
+  if (!decode_plugin_info(buffer, &plugin_info)) {
+    Log::error("Corrupt plugin database entry, refusing to open plugin");
+    return nullptr;
+  }
 
   Log::debug("Opening plugin: {}", plugin_info.name);
 
   switch (plugin_info.format) {
-    case PluginFormat::Native: break;
-    case PluginFormat::VST3: return vst3_open_plugin(uid, plugin_info);
-    default: WB_UNREACHABLE();
+    case PluginFormat::Native:
+      Log::error("Native plugin format is not implemented");
+      return nullptr;
+    case PluginFormat::VST3:
+      return vst3_open_plugin(uid, plugin_info);
+    default:
+      Log::error("Unknown plugin format {}", (uint32_t)plugin_info.format);
+      return nullptr;
   }
-
-  return nullptr;
 }
 
 void pm_close_plugin(PluginInterface* plugin) {
+  if (plugin == nullptr)
+    return;
   switch (plugin->format) {
     case PluginFormat::Native: break;
     case PluginFormat::VST3: vst3_close_plugin(plugin); break;
+    default:
+      Log::error("Cannot close plugin with unknown format {}", (uint32_t)plugin->format);
+      break;
   }
 }
 }  // namespace wb

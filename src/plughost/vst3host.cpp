@@ -536,13 +536,16 @@ Steinberg::tresult PLUGIN_API VST3PluginWrapper::queryInterface(const Steinberg:
 //
 
 PluginInterface* vst3_open_plugin(PluginUID uid, const PluginInfo& info) {
-  assert(info.descriptor_id.size() == sizeof(Steinberg::TUID));
+  if (info.descriptor_id.size() != sizeof(Steinberg::TUID)) {
+    Log::error("Invalid VST3 descriptor size {}", info.descriptor_id.size());
+    return nullptr;
+  }
   VST3Module* module = create_module(info.path);
   if (!module)
     return nullptr;
 
   Steinberg::TUID tuid;
-  std::memcpy(tuid, info.descriptor_id.data(), info.descriptor_id.size());
+  std::memcpy(tuid, info.descriptor_id.data(), sizeof(Steinberg::TUID));
 
   // Create plugin component instance
   auto& factory = module->mod_ptr->getFactory();

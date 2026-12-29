@@ -13,13 +13,13 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 00:18 WIB
+Terakhir diperbarui: 2026-12-30 00:34 WIB
 
 ## Ringkasan status
 
-- Fixed ronde ini: WB-001, WB-003, WB-004, WB-020.
-- Sebagian: WB-011.
-- Masih open: WB-002, WB-005, WB-006, WB-007, WB-008, WB-009, WB-010,
+- Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-020.
+- Sebagian: WB-009 (note invalid saat load), WB-011.
+- Masih open: WB-005, WB-007, WB-008, WB-009, WB-010,
   WB-012, WB-013, WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
 
 Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
@@ -44,11 +44,27 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   **belum terverifikasi**.
 
 ### WB-002 — File project rusak bisa crash
-- Severity: kritis. Status: open.
-- File: `src/engine/project.cpp`, `src/core/serdes.h`.
+- Severity: kritis. Status: **fixed 2026-12-30 00:34 WIB**.
+- File: `src/engine/project.cpp`, `src/engine/project_validate.h`,
+  `src/core/serdes.h`, `src/ui/control_bar.cpp`.
 - Masalah: `asset_id` tanpa cek bounds, alokasi null tak dicek, clip
   nullptr tertinggal, type asing `WB_UNREACHABLE()`, msgpack unpack
   tanpa try/catch, assert tipe hilang di Release.
+- Fix: MsgpackReader menangkap exception unpack, menolak input kosong,
+  trailing garbage, dan >256 MiB; array_get/map_find tipe salah
+  mengembalikan nil; as_number tanda dan clamp benar (termasuk
+  FLOAT32 yang dulu terlewat is_num). Validator memeriksa seluruh
+  pohon sebelum engine disentuh: key wbpr, versi format 1, tipe dan
+  rentang field, batas jumlah, asset_id audio/MIDI dalam tabel,
+  clip type dikenal. Load: alokasi Track/Clip/MIDI dicek null, clip
+  dan track dibangun lokal lalu diterbitkan utuh, tidak ada nullptr
+  hole, sample/MIDI hilang jadi placeholder indeks tetap dan clip
+  kosong, note invalid diskip kompak dengan validasi key 0-132,
+  velocity 0-1, waktu, dan flags. Pemanggil UI tidak lagi assert
+  pada file rusak.
+- Verifikasi: `test/test_project.cpp` ASan+UBSan lulus (lihat
+  CHANGELOG). Build penuh dan buka project di Windows Camila belum
+  terverifikasi.
 
 ### WB-003 — LocalQueue::reserve mengacaukan pointer, back() salah
 - Severity: tinggi. Status: **fixed 2026-12-30 00:18 WIB**.
@@ -83,11 +99,27 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   mengubah tracks/buffer tanpa lock yang sama dengan audio thread.
 
 ### WB-006 — Plugin DB kosong/rusak bisa crash/overflow
-- Severity: tinggi. Status: open.
-- File: `src/plughost/plugin_manager.cpp`, `src/plughost/vst3host.cpp`.
+- Severity: tinggi. Status: **fixed 2026-12-30 00:34 WIB**.
+- File: `src/plughost/plugin_manager.cpp`,
+  `src/plughost/plugin_info_codec.h`, `src/plughost/plugin_manager.h`,
+  `src/plughost/vst3host.cpp`, `src/core/stream.h`,
+  `src/core/byte_buffer.h`.
 - Masalah: status `db->Get` diabaikan, decode tanpa bounds/versi,
   memcpy UID/descriptor 16 byte tanpa cek ukuran, DB gagal dibuka
   berujung null deref di Release.
+- Fix: codec DB v1 diekstrak dan decode jadi bool yang menolak
+  buffer kosong/terpotong/garbage, versi asing, format asing,
+  length string >1 MiB, dan trailing byte, tanpa mengubah output
+  saat gagal. Semua pemanggil open_plugin_db menangani nullptr;
+  Get NotFound/error dibedakan dan return nullptr; fetch melewati
+  key bukan 16 byte dan entri rusak, info segar per entri, status
+  iterator dicek; update menolak descriptor bukan 16 byte dan
+  format asing; notify hanya saat operasi sukses; vst3_open_plugin
+  menolak descriptor bukan 16 byte; pm_close_plugin guard null.
+  io_read string tidak lagi resize dari length sampah.
+- Verifikasi: test codec di `test/test_project.cpp` termasuk semua
+  truncasi record valid, ASan+UBSan lulus. Jalur LevelDB nyata dan
+  Windows Camila belum terverifikasi.
 
 ### WB-007 — Spinlock, logging, dan queue hang di jalur audio/UI
 - Severity: sedang-tinggi. Status: open.
@@ -113,7 +145,9 @@ terakhir), jadi tidak didaftarkan sebagai bug.
 - Masalah: file di-truncate sebelum serialisasi dan error tulis
   diabaikan; speed clip, solo/active, main volume, plugin/input track
   tidak tersimpan benar; asset tak terdaftar diam-diam jadi indeks 0;
-  note MIDI invalid saat load menggeser/menghilangkan note valid.
+  note MIDI invalid saat load menggeser/menghilangkan note valid
+  (bagian note ini fixed 2026-12-30 00:34 WIB bersama WB-002;
+  sisa save atomik/kehilangan data masih open).
 
 ### WB-010 — Bounds API engine dan kandidat crash runtime
 - Severity: sedang. Status: open (sebagian kandidat, perlu runtime).
@@ -125,7 +159,7 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   (pop mengembalikan tipe salah, size naik saat pop, tanpa destructor).
 
 ### WB-011 — Test tipis, test project kosong, CI tanpa sanitizer
-- Severity: sedang. Status: sebagian fixed 2026-12-30 00:18 WIB.
+- Severity: sedang. Status: sebagian fixed 2026-12-30 00:18 WIB, test_project diisi 2026-12-30 00:34 WIB.
 - File: `test/`, `.github/workflows/cmake-multi-platform.yml`.
 - Sudah: test_vector compile lagi (WB-020), test lifetime Vector dan
   test LocalQueue ditambah.
