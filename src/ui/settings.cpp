@@ -6,6 +6,7 @@
 #include "app_event.h"
 #include "config.h"
 #include "engine/audio_io.h"
+#include "engine/audio_io_logic.h"
 #include "window.h"
 
 static const char* io_types[] = {
@@ -17,10 +18,6 @@ static const char* io_types[] = {
 
 static const char* sample_rates[] = {
   "44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz", "176400 Hz", "192000 Hz",
-};
-
-static const char* buffer_sizes[] = {
-  "32", "64", "128", "256", "512", "1024", "2048", "4096",
 };
 
 namespace wb {
@@ -38,6 +35,13 @@ void SettingsWindow::render() {
     }
 
     if (ImGui::BeginTabItem("Audio")) {
+      if (!g_audio_io) {
+        ImGui::TextUnformatted("Audio I/O unavailable");
+        ImGui::EndTabItem();
+        ImGui::EndTabBar();
+        ImGui::End();
+        return;
+      }
       uint32_t io_type_index = static_cast<uint32_t>(g_audio_io_type);
       const char* io_type_preview = io_types[io_type_index];
       const AudioDeviceProperties& current_output_devprop = g_output_device_properties;
@@ -104,7 +108,7 @@ void SettingsWindow::render() {
       }
 
       if (g_audio_io->is_open()) {
-        uint32_t current_sample_rate_idx = (uint32_t)g_audio_sample_rate;
+        uint32_t current_sample_rate_idx = (uint32_t)g_audio_sample_rate < (uint32_t)AudioDeviceSampleRate::Max ? (uint32_t)g_audio_sample_rate : 1;
         uint32_t current_input_format = (uint32_t)g_audio_input_format;
         uint32_t current_output_format = (uint32_t)g_audio_output_format;
         uint32_t current_buffer_size = g_audio_buffer_size;
@@ -112,8 +116,14 @@ void SettingsWindow::render() {
         const char* input_format_str = get_audio_format_string(g_audio_input_format);
         const char* output_format_str = get_audio_format_string(g_audio_output_format);
 
-        ImGui::BeginDisabled();
-        ImGui::Checkbox("Exclusive mode", &g_audio_exclusive_mode);
+        // Exclusive is a real, persisted choice where the backend
+        // supports it; elsewhere it stays visibly unavailable.
+        bool exclusive_supported = g_audio_io->exclusive_mode_support();
+        if (!exclusive_supported)
+          g_audio_exclusive_mode = false;
+        ImGui::BeginDisabled(!exclusive_supported);
+        if (ImGui::Checkbox("Exclusive mode", &g_audio_exclusive_mode))
+          audio_settings_changed = true;
         ImGui::EndDisabled();
 
         if (g_audio_exclusive_mode) {
@@ -175,7 +185,11 @@ void SettingsWindow::render() {
         std::snprintf(tmp, sizeof(tmp), "%u (%.2f ms)", current_buffer_size, current_period_ms);
 
         if (ImGui::BeginCombo("Buffer Size", tmp)) {
-          uint32_t min_buffer_size = period_to_buffer_size(g_audio_io->min_period, current_sample_rate_value);
+          uint32_t alignment = g_audio_io->buffer_alignment == 0 ? 1 : g_audio_io->buffer_alignment;
+          uint32_t min_buffer_size = align_buffer_size_up(
+              period_to_buffer_size(g_audio_io->min_period, current_sample_rate_value), alignment);
+          if (min_buffer_size == 0)
+            min_buffer_size = alignment;
 
           while (min_buffer_size <= 4096) {
             const bool is_selected = min_buffer_size == current_buffer_size;
@@ -191,13 +205,7 @@ void SettingsWindow::render() {
             if (is_selected)
               ImGui::SetItemDefaultFocus();
 
-            // Align next size
-            uint32_t size_rem = min_buffer_size % g_audio_io->buffer_alignment;
-            if (size_rem == 0) {
-              min_buffer_size += g_audio_io->buffer_alignment;
-            } else {
-              min_buffer_size += size_rem;
-            }
+            min_buffer_size = next_buffer_size(min_buffer_size, alignment);
           }
 
           ImGui::EndCombo();

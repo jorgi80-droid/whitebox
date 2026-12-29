@@ -42,6 +42,15 @@ void convert_to_interleaved_f32(
     size_t num_samples,
     uint32_t num_channels);
 
+void convert_interleaved_i16_to_deinterleaved_f32(
+    float* const* dst, const int16_t* src, size_t dst_offset, size_t num_samples, uint32_t num_channels);
+void convert_interleaved_i24_to_deinterleaved_f32(
+    float* const* dst, const std::byte* src, size_t dst_offset, size_t num_samples, uint32_t num_channels);
+void convert_interleaved_i24_x8_to_deinterleaved_f32(
+    float* const* dst, const int32_t* src, size_t dst_offset, size_t num_samples, uint32_t num_channels);
+void convert_interleaved_i32_to_deinterleaved_f32(
+    float* const* dst, const int32_t* src, size_t dst_offset, size_t num_samples, uint32_t num_channels);
+
 void convert_to_deinterleaved_f32(
     float* const* dst,
     const float* src,

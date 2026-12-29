@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "audio_format.h"
 #include "audio_format_conv.h"
 #include "memory.h"
@@ -35,6 +37,33 @@ struct AudioBuffer {
       assert(channel_buffers[i] && "Cannot allocate memory for audio buffer");
       std::memset(channel_buffers[i], 0, sample_count * sizeof(T));
     }
+  }
+
+  AudioBuffer(const AudioBuffer&) = delete;
+  AudioBuffer& operator=(const AudioBuffer&) = delete;
+
+  inline AudioBuffer(AudioBuffer&& other) noexcept
+      : n_samples(other.n_samples),
+        n_channels(other.n_channels),
+        channel_capacity(other.channel_capacity),
+        channel_buffers(internal_channel_buffers) {
+    if (other.channel_buffers == other.internal_channel_buffers) {
+      for (uint32_t i = 0; i < n_channels; i++)
+        internal_channel_buffers[i] = other.internal_channel_buffers[i];
+    } else {
+      channel_buffers = other.channel_buffers;
+    }
+    other.n_samples = 0;
+    other.n_channels = 0;
+    other.channel_buffers = other.internal_channel_buffers;
+  }
+
+  inline AudioBuffer& operator=(AudioBuffer&& other) noexcept {
+    if (this != &other) {
+      this->~AudioBuffer();
+      new (this) AudioBuffer(std::move(other));
+    }
+    return *this;
   }
 
   inline ~AudioBuffer() {
@@ -132,11 +161,29 @@ struct AudioBuffer {
   }
 
   inline void deinterleave_samples_from(const void* src, uint32_t dst_offset, uint32_t count, AudioFormat format) {
+    // Every format the backends can negotiate converts here; an
+    // unknown format becomes silence instead of an assert that
+    // vanishes in Release while garbage is processed (WB-014).
     switch (format) {
-      case AudioFormat::F32:
-        convert_to_deinterleaved_f32(channel_buffers, (float*)src, dst_offset, count, n_channels);
+      case AudioFormat::I16:
+        convert_interleaved_i16_to_deinterleaved_f32(channel_buffers, (const int16_t*)src, dst_offset, count, n_channels);
         break;
-      default: assert(false);
+      case AudioFormat::I24:
+        convert_interleaved_i24_to_deinterleaved_f32(channel_buffers, (const std::byte*)src, dst_offset, count, n_channels);
+        break;
+      case AudioFormat::I24_X8:
+        convert_interleaved_i24_x8_to_deinterleaved_f32(channel_buffers, (const int32_t*)src, dst_offset, count, n_channels);
+        break;
+      case AudioFormat::I32:
+        convert_interleaved_i32_to_deinterleaved_f32(channel_buffers, (const int32_t*)src, dst_offset, count, n_channels);
+        break;
+      case AudioFormat::F32:
+        convert_to_deinterleaved_f32(channel_buffers, (const float*)src, dst_offset, count, n_channels);
+        break;
+      default:
+        for (uint32_t c = 0; c < n_channels; c++)
+          std::memset(channel_buffers[c] + dst_offset, 0, count * sizeof(T));
+        break;
     }
   }
 
@@ -155,7 +202,9 @@ struct AudioBuffer {
         convert_f32_to_interleaved_i32((int32_t*)dst, channel_buffers, offset, count, n_channels);
         break;
       case AudioFormat::F32: convert_to_interleaved_f32((float*)dst, channel_buffers, offset, count, n_channels); break;
-      default: assert(false);
+      default:
+        std::memset(dst, 0, (size_t)count * n_channels * get_audio_format_size(format));
+        break;
     }
   }
 

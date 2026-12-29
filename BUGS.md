@@ -13,15 +13,16 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 01:07 WIB
+Terakhir diperbarui: 2026-12-30 01:16 WIB
 
 ## Ringkasan status
 
-- Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-009, WB-020.
+- Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-009, WB-013,
+  WB-020.
 - Sebagian: WB-005, WB-007, WB-008 (sandbox scan + reload
-  component), WB-011, WB-014.
-- Masih open: WB-005, WB-007, WB-008, WB-010, WB-012, WB-013,
-  WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
+  component), WB-011, WB-014, WB-015.
+- Masih open: WB-005, WB-007, WB-008, WB-010, WB-012, WB-014,
+  WB-015, WB-016, WB-017, WB-018, WB-019.
 
 Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
 `clips.end()` tidak terbukti (lower_bound custom clamp ke elemen
@@ -267,17 +268,34 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   nbytes (risiko overrun); prioritas thread dan disconnect diabaikan.
 
 ### WB-013 — WASAPI Windows: channel tertukar, close bisa hang
-- Severity: tinggi (Windows). Status: open.
-- File: `src/engine/audio_io_wasapi.cpp`, `src/engine/audio_io.cpp`.
-- Masalah: max input/output channel tertukar; exclusive channel_count
-  tidak diset dan exclusive dimatikan di UI; close menunggu event
-  INFINITE tanpa sinyal bangun sehingga join bisa hang; deteksi format
-  shared hanya dari GUID SubFormat; banyak HRESULT diabaikan termasuk
-  default device yang bisa null-deref; input beda sample rate tidak
-  ditangani.
+- Severity: tinggi (Windows). Status: **fixed 2026-12-30 01:16 WIB**.
+- File: `src/engine/audio_io_wasapi.cpp`, `src/engine/audio_io_logic.h`,
+  `src/config.cpp`, `src/ui/settings.cpp`.
+- Masalah awal: max input/output channel tertukar; exclusive
+  channel_count tidak diset dan exclusive dimatikan di UI; close
+  menunggu event INFINITE tanpa sinyal bangun sehingga join bisa
+  hang; deteksi format shared hanya dari GUID SubFormat; banyak
+  HRESULT diabaikan termasuk default device yang bisa null-deref;
+  input beda sample rate tidak ditangani.
+- Fix: probing/mask/max channel input dan output dipisah benar;
+  exclusive membuka stream stereo dengan channel_count diset, UI
+  diaktifkan, pilihan tersimpan, gagal exclusive jatuh ke shared
+  dengan log. Close membangunkan thread lewat stop event dan wait
+  timeout. Tanpa input/output tidak null-deref, stream satu arah
+  ditangani. HRESULT enumerasi/default/activate/mix format/periode/
+  initialize/event/service/start/stop/buffer dicek dan gagal
+  bersih. Format shared dari container + valid bits. Rate shared
+  input/output berbeda ditolak eksplisit sebelum start (belum ada
+  resampler), config lalu mencoba output-only. Device
+  ditambah/dicabut/default berubah me-rescan dan me-restart bila
+  device aktif hilang.
+- Sisa terkait, bukan WB-013: belum ada resampler antar-device,
+  exclusive hanya stereo, dan build MSVC/WASAPI nyata di Windows
+  Camila belum terverifikasi.
 
 ### WB-014 — Realtime-unsafe di thread audio
-- Severity: sedang. Status: sebagian fixed 2026-12-30 00:58 WIB.
+- Severity: sedang. Status: sebagian fixed 2026-12-30 00:58 WIB, dilanjutkan
+  2026-12-30 01:16 WIB.
 - File: `src/engine/engine.cpp`, `src/engine/audio_record.cpp`,
   `src/engine/audio_record.h`, `src/engine/audio_io_wasapi.cpp`,
   `src/engine/audio_io_pulseaudio.cpp`.
@@ -288,17 +306,31 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   di-drop dan dihitung (`dropped_frames()`), state di-reset saat
   start. Malloc queue WASAPI dicek sebelum stream start, assert
   F32 dihapus, log callback PulseAudio dihapus.
-- Sisa open: alokasi buffer sekali di awal thread WASAPI masih ada;
-  alokasi/logging di dalam plugin VST3 pihak ketiga di luar kendali
-  host; perilaku di Windows nyata belum terverifikasi.
+- Fix lanjutan 2026-12-30 01:16 WIB: buffer audio dan queue capture
+  dialokasikan di `start()` sebelum thread dibuat, input non-F32
+  dikonversi benar, format tak dikenal jadi silence, tidak ada
+  alokasi/logging/assert format di thread audio sesudah start.
+- Sisa open: alokasi/logging di dalam plugin VST3 pihak ketiga di
+  luar kendali host; perilaku di Windows nyata belum
+  terverifikasi.
 
 ### WB-015 — Settings audio tidak round-trip dengan benar
-- Severity: sedang. Status: open.
-- File: `src/config.cpp`, `src/ui/settings.cpp`.
-- Masalah: `input_device_id` tersimpan dari ID output; ID device hasil
-  `std::hash` tidak dijamin stabil antar-build; exclusive dan format
-  tidak disimpan; pause/stop audio engine kosong; engine hardcode
-  2 in / 2 out tanpa routing channel; tidak ada latency compensation.
+- Severity: sedang. Status: sebagian fixed 2026-12-30 01:16 WIB.
+- File: `src/config.cpp`, `src/ui/settings.cpp`,
+  `src/engine/audio_io_logic.h`.
+- Masalah awal: `input_device_id` tersimpan dari ID output; ID
+  device hasil `std::hash` tidak dijamin stabil antar-build;
+  exclusive dan format tidak disimpan; pause/stop audio engine
+  kosong; engine hardcode 2 in / 2 out tanpa routing channel;
+  tidak ada latency compensation.
+- Fix: input ID tersimpan dari device input; ID FNV-1a stabil
+  antar-build (pilihan lama sekali jatuh ke default); exclusive
+  mode dan format input/output tersimpan/termuat; nilai settings
+  salah tipe jatuh ke fallback; buffer size align ke atas dengan
+  guard alignment 0 dan daftar UI selalu aligned; pause/stop
+  menghentikan stream dan device.
+- Sisa open: routing channel tetap stereo 2 in / 2 out, belum ada
+  latency compensation/round-trip measurement.
 
 ## Stub / fitur belum ada
 

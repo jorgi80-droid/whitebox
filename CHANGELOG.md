@@ -13,6 +13,72 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 01:16 WIB — P1 WB-013/WB-015/WB-014: driver WASAPI dan settings audio
+
+Basis: master `fc5e20d`. Tetap kode yang ada (C++/ImGui/Vulkan),
+tanpa TypeScript/WebView2/QML.
+
+### Diperbaiki
+
+- WB-013 `src/engine/audio_io_wasapi.cpp`: channel input/output
+  tidak lagi tertukar di probing format, mask, dan max channel.
+  Exclusive mode channel_count diset dari stream yang dibuka
+  (stereo), UI exclusive diaktifkan karena jalurnya lengkap, dan
+  kegagalan exclusive jatuh ke shared dengan log, bukan diam.
+- WB-013 close tidak hang: thread dibangunkan lewat stop event
+  sebelum join dan wait memakai timeout, bukan INFINITE. Tanpa
+  input atau tanpa output device tidak null-deref; stream
+  output-only dan input-only ditangani. Semua HRESULT penting
+  dicek: EnumAudioEndpoints, GetCount, Item, GetId,
+  OpenPropertyStore, GetDefaultAudioEndpoint (tidak ada default
+  adalah keadaan normal), Activate, GetMixFormat,
+  GetSharedModeEnginePeriod (fallback periode device),
+  GetDevicePeriod, Initialize, SetEventHandle, GetBufferSize,
+  GetService, Start/Stop, GetBuffer/ReleaseBuffer,
+  GetCurrentPadding.
+- WB-013 format shared dideteksi dari container + valid bits
+  (`src/engine/audio_io_logic.h`), bukan GUID SubFormat saja yang
+  tidak bisa membedakan I16/I24/I24_X8/I32. Sample rate shared
+  input/output berbeda ditolak eksplisit sebelum start (belum ada
+  resampler), lalu config mencoba output-only agar playback tetap
+  jalan. Device ditambah/dicabut/default berubah me-rescan dan
+  me-restart engine bila device aktif hilang.
+- WB-014 input non-F32 sekarang dikonversi benar
+  (`src/core/audio_format_conv.*`, `src/core/audio_buffer.h`:
+  I16/I24/I24_X8 left-justified/I32), format tak dikenal jadi
+  silence, bukan assert yang hilang di Release. Interleave I24
+  menulis tiap channel di offsetnya sendiri. Buffer audio dan
+  queue capture dialokasikan di `start()` sebelum thread dibuat;
+  tidak ada alokasi, logging, atau assert format di thread audio.
+  `AudioBuffer` move semantics benar (sebelumnya assign menyalin
+  pointer lalu temporary membebaskannya), dan
+  `allocate_aligned` Linux membulatkan ukuran ke alignment.
+- WB-015 `src/config.cpp` + `src/ui/settings.cpp`:
+  `input_device_id` tersimpan dari device input (sebelumnya dari
+  output), ID device FNV-1a stabil antar-build (pilihan lama
+  sekali jatuh ke default), exclusive mode dan format input/output
+  tersimpan dan termuat, nilai settings salah tipe jatuh ke
+  fallback bukan throw, buffer size di-align ke atas dengan guard
+  alignment 0, daftar buffer UI selalu aligned dan naik, dan
+  pause/stop audio engine benar-benar menghentikan stream/device.
+
+### Verifikasi
+
+- Test baru `test/test_audio_io_logic.cpp`: device ID stabil,
+  deteksi format dari bit depth, channel mask, buffer alignment,
+  nama format settings, konversi input non-F32, offset interleave
+  I24. Suite terisolasi ASan+UBSan (vector, queue, threading,
+  plugin lifecycle, audio_io_logic): 473 assertions dalam 29
+  test cases, semua lulus (89 assertions baru).
+- `audio_io_wasapi.cpp`, `config.cpp`, dan `settings.cpp` lulus
+  syntax-check dengan stub header Windows/ImGui/fmt/spdlog.
+- Belum terverifikasi: build MSVC dan WASAPI nyata di Windows
+  Camila, termasuk exclusive mode, cabut device saat bunyi, dan
+  tutup aplikasi saat playback. Sisa WB-014/WB-015 dicatat di
+  BUGS.md (routing channel tetap stereo, belum ada latency
+  compensation, plugin pihak ketiga di luar kendali host).
+
+
 ## 2026-12-30 01:07 WIB — P0 WB-009: save atomik dan field project lengkap
 
 Basis: master `04a4b6f`. Tetap C++, master fork saja. Format project

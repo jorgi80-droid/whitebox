@@ -16,7 +16,12 @@ inline void* allocate_aligned(size_t size, size_t alignment = 16) noexcept {
 #ifdef WB_PLATFORM_WINDOWS
   return _aligned_malloc(size, alignment);
 #else
-  return std::aligned_alloc(alignment, size);
+  // std::aligned_alloc requires the size to be a multiple of the
+  // alignment; small buffers (e.g. 2 samples) violated that.
+  if (alignment == 0)
+    alignment = 16;
+  size_t rounded = size == 0 ? alignment : ((size + alignment - 1) / alignment) * alignment;
+  return std::aligned_alloc(alignment, rounded);
 #endif
 }
 

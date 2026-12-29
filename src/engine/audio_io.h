@@ -77,12 +77,12 @@ struct AudioIO {
   uint32_t exclusive_sample_rate_bit_flags = 0;
   uint32_t exclusive_input_format_bit_flags = 0;
   uint32_t exclusive_output_format_bit_flags = 0;
-  AudioFormat shared_mode_output_format{};
-  AudioFormat shared_mode_input_format{};
-  AudioDeviceSampleRate shared_mode_sample_rate{};
+  AudioFormat shared_mode_output_format = AudioFormat::Unknown;
+  AudioFormat shared_mode_input_format = AudioFormat::Unknown;
+  AudioDeviceSampleRate shared_mode_sample_rate = AudioDeviceSampleRate::Hz48000;
   AudioDevicePeriod min_period = 0;
   bool low_latency_shared_mode{};
-  uint32_t buffer_alignment = 0;
+  uint32_t buffer_alignment = 1;  // never 0: callers divide/modulo by it
   bool open = false;
 
   uint32_t get_input_device_count() const {
