@@ -8,7 +8,9 @@
 #include "clip_edit.h"
 #include "core/core_math.h"
 #include "core/debug.h"
+#include "plughost/plugin_lifecycle.h"
 #include "track.h"
+#include "window_manager.h"
 
 using namespace std::chrono_literals;
 
@@ -16,6 +18,23 @@ namespace wb {
 
 inline static constexpr double round_ppq(double beat, double ppq) {
   return math::round(beat * ppq) / ppq;
+}
+
+// Single place that tears a plugin instance down. The handler is
+// detached first so no edit callback can reach the track (which may be
+// about to be deleted) while the plugin shuts down, and the editor
+// window is closed before the instance it points at is destroyed.
+// Callers must already have unpublished the plugin from its track
+// under editor_lock, so the audio thread cannot process it any more.
+static void close_plugin_instance(PluginInterface* plugin) {
+  if (plugin == nullptr)
+    return;
+  plugin->set_handler(nullptr, nullptr);
+  if (plugin->has_window_attached())
+    wm_close_plugin_window(plugin);
+  plugin->stop_processing();
+  plugin->shutdown();
+  pm_close_plugin(plugin);
 }
 
 Engine::~Engine() {
@@ -57,12 +76,18 @@ void Engine::set_audio_channel_config(
 }
 
 void Engine::clear_all() {
+  // Unpublish every track under the lock the audio thread holds while
+  // processing, then close plugins and delete tracks outside the lock
+  // so plugin shutdown cannot stall or race the audio callback.
+  std::vector<Track*> removed;
+  editor_lock.lock();
+  removed.swap(tracks);
   track_input_groups.clear();
-  for (auto track : tracks) {
+  editor_lock.unlock();
+  for (auto track : removed) {
     delete_plugin_from_track(track);
     delete track;
   }
-  tracks.clear();
 }
 
 void Engine::play() {
@@ -208,20 +233,29 @@ Track* Engine::add_track(const std::string& name) {
 }
 
 void Engine::delete_track(uint32_t slot) {
+  Track* track = nullptr;
   editor_lock.lock();
-  Track* track = tracks[slot];
-  if (track->input.type != TrackInputType::None)
-    set_track_input(slot, TrackInputType::None, 0, false);
-  tracks.erase(tracks.begin() + slot);
-  delete track;
+  if (slot < tracks.size()) {
+    track = tracks[slot];
+    if (track->input.type != TrackInputType::None)
+      set_track_input(slot, TrackInputType::None, 0, false);
+    tracks.erase(tracks.begin() + slot);
+  }
   editor_lock.unlock();
+  if (track == nullptr)
+    return;
+  // The track is unpublished, so the audio thread cannot reach it;
+  // close its plugin (and editor window) before deleting the track
+  // the plugin handler points at.
+  delete_plugin_from_track(track);
+  delete track;
 }
 
 void Engine::delete_track(uint32_t first_slot, uint32_t count) {
-  auto track_begin = g_engine.tracks.begin() + first_slot;
-  auto track_end = track_begin + count;
-  g_engine.editor_lock.lock();
-  g_engine.editor_lock.unlock();
+  TrackDeleteRange range = normalize_track_delete_range((uint32_t)tracks.size(), first_slot, count);
+  // Each single delete shifts the following tracks down into first_slot.
+  for (uint32_t i = 0; i < range.count; i++)
+    delete_track(range.first);
 }
 
 void Engine::move_track(uint32_t from_slot, uint32_t to_slot) {
@@ -1464,89 +1498,126 @@ void Engine::set_clip_gain(Track* track, uint32_t clip_id, float gain) {
 }
 
 PluginInterface* Engine::add_plugin_to_track(Track* track, PluginUID uid) {
+  if (track == nullptr || uid == nullptr)
+    return nullptr;
   PluginInterface* plugin = pm_open_plugin(uid);
   if (!plugin) {
     Log::error("Failed to open plugin");
     return nullptr;
   }
 
-  if (WB_PLUG_FAIL(plugin->init())) {
-    plugin->shutdown();
-    pm_close_plugin(plugin);
-    Log::error("Failed to initialize plugin");
-    return nullptr;
-  }
-
-  plugin->set_handler(&track->plugin_handler, track);
-
-  uint32_t input_audio_bus_count = plugin->get_audio_bus_count(false);
-  uint32_t output_audio_bus_count = plugin->get_audio_bus_count(true);
-  uint32_t input_event_bus_count = plugin->get_event_bus_count(false);
   uint32_t default_input_bus = 0;
   uint32_t default_output_bus = 0;
 
-  Log::debug("---- Plugin audio input bus ----");
-  for (uint32_t i = 0; i < input_audio_bus_count; i++) {
-    PluginAudioBusInfo bus_info;
-    plugin->get_audio_bus_info(false, i, &bus_info);
-    Log::debug("Bus: {} ({})", bus_info.name, bus_info.id);
-    Log::debug("\tChannel count: {}", bus_info.channel_count);
-    Log::debug("\tDefault bus: {}", bus_info.default_bus);
-    if (bus_info.default_bus) {
-      if (WB_PLUG_FAIL(plugin->activate_audio_bus(false, i, true)))
-        Log::error("Failed to open audio input bus {}", i);
-      default_input_bus = i;
+  // The candidate is set up completely before it is committed to the
+  // track. Any failure closes only the candidate and leaves the
+  // track's current plugin running untouched; on success the replaced
+  // plugin is closed after the swap. See plugin_lifecycle.h.
+  track->pending_plugin_instance = plugin;
+  auto setup = [&](PluginInterface* candidate) {
+    // Handler first: a plugin may call begin/perform/endEdit
+    // synchronously from inside init().
+    candidate->set_handler(&track->plugin_handler, track);
+    if (WB_PLUG_FAIL(candidate->init())) {
+      Log::error("Failed to initialize plugin");
+      return false;
     }
-  }
 
-  Log::debug("---- Plugin audio output bus ----");
-  for (uint32_t i = 0; i < output_audio_bus_count; i++) {
-    PluginAudioBusInfo bus_info;
-    plugin->get_audio_bus_info(true, i, &bus_info);
-    Log::debug("Bus: {} ({})", bus_info.name, bus_info.id);
-    Log::debug("\tChannel count: {}", bus_info.channel_count);
-    Log::debug("\tDefault bus: {}", bus_info.default_bus);
-    if (bus_info.default_bus) {
-      if (WB_PLUG_FAIL(plugin->activate_audio_bus(true, i, true)))
-        Log::error("Failed to open audio input bus {}", i);
-      default_output_bus = i;
+    uint32_t input_audio_bus_count = candidate->get_audio_bus_count(false);
+    uint32_t output_audio_bus_count = candidate->get_audio_bus_count(true);
+    uint32_t input_event_bus_count = candidate->get_event_bus_count(false);
+    if (output_audio_bus_count == 0) {
+      Log::error("Plugin has no audio output bus");
+      return false;
     }
-  }
 
-  Log::debug("---- Plugin event input bus ----");
-  for (uint32_t i = 0; i < input_event_bus_count; i++) {
-    PluginEventBusInfo bus_info;
-    plugin->get_event_bus_info(false, i, &bus_info);
-    Log::debug("Bus: {} ({})", bus_info.name, bus_info.id);
-    if (WB_PLUG_FAIL(plugin->activate_event_bus(false, i, true)))
-      Log::error("Failed to open audio input bus {}", i);
-  }
+    // Activate the default audio buses; when a plugin marks none as
+    // default, fall back to bus 0, which is the bus Track::process
+    // feeds. A bus that fails to activate fails the whole install
+    // instead of leaving a silent plugin on the track.
+    auto activate_default_audio_bus = [&](bool is_output, uint32_t bus_count, uint32_t& default_bus) {
+      if (bus_count == 0)
+        return true;
+      default_bus = 0;
+      bool found_default = false;
+      for (uint32_t i = 0; i < bus_count; i++) {
+        PluginAudioBusInfo bus_info{};
+        if (WB_PLUG_FAIL(candidate->get_audio_bus_info(is_output, i, &bus_info))) {
+          Log::error("Failed to query plugin audio {} bus {}", is_output ? "output" : "input", i);
+          return false;
+        }
+        Log::debug("Plugin audio {} bus {}: {} ({} channels, default {})", is_output ? "output" : "input", i,
+                   bus_info.name, bus_info.channel_count, bus_info.default_bus);
+        if (bus_info.default_bus && !found_default) {
+          default_bus = i;
+          found_default = true;
+        }
+      }
+      if (WB_PLUG_FAIL(candidate->activate_audio_bus(is_output, default_bus, true))) {
+        Log::error("Failed to activate plugin audio {} bus {}", is_output ? "output" : "input", default_bus);
+        return false;
+      }
+      return true;
+    };
 
-  if (WB_PLUG_FAIL(plugin->init_processing(PluginProcessingMode::Realtime, audio_buffer_size, (double)audio_sample_rate))) {
-    Log::error("Cannot initialize processing");
-  }
+    if (!activate_default_audio_bus(false, input_audio_bus_count, default_input_bus))
+      return false;
+    if (!activate_default_audio_bus(true, output_audio_bus_count, default_output_bus))
+      return false;
 
-  if (WB_PLUG_FAIL(plugin->start_processing()))
-    Log::error("Cannot start plugin processing");
+    for (uint32_t i = 0; i < input_event_bus_count; i++) {
+      PluginEventBusInfo bus_info{};
+      if (WB_PLUG_FAIL(candidate->get_event_bus_info(false, i, &bus_info))) {
+        Log::error("Failed to query plugin event input bus {}", i);
+        return false;
+      }
+      if (WB_PLUG_FAIL(candidate->activate_event_bus(false, i, true))) {
+        Log::error("Failed to activate plugin event input bus {}", i);
+        return false;
+      }
+    }
 
-  editor_lock.lock();
-  track->default_input_bus = default_input_bus;
-  track->default_output_bus = default_output_bus;
-  track->plugin_instance = plugin;
-  editor_lock.unlock();
-  return plugin;
+    if (audio_buffer_size == 0 || audio_sample_rate == 0) {
+      Log::error("Cannot initialize plugin processing without an audio device configuration");
+      return false;
+    }
+    if (WB_PLUG_FAIL(candidate->init_processing(
+            PluginProcessingMode::Realtime, audio_buffer_size, (double)audio_sample_rate))) {
+      Log::error("Cannot initialize plugin processing");
+      return false;
+    }
+    if (WB_PLUG_FAIL(candidate->start_processing())) {
+      Log::error("Cannot start plugin processing");
+      return false;
+    }
+    return true;
+  };
+
+  auto commit = [&](PluginInterface* candidate) {
+    track->pending_plugin_instance = nullptr;
+    editor_lock.lock();
+    track->default_input_bus = default_input_bus;
+    track->default_output_bus = default_output_bus;
+    track->plugin_instance = candidate;
+    editor_lock.unlock();
+  };
+
+  PluginInterface* installed =
+      install_plugin_candidate(track->plugin_instance, plugin, setup, commit, close_plugin_instance);
+  if (installed == nullptr)
+    track->pending_plugin_instance = nullptr;
+  return installed;
 }
 
 void Engine::delete_plugin_from_track(Track* track) {
-  if (track->plugin_instance) {
-    PluginInterface* plugin = track->plugin_instance;
-    editor_lock.lock();
-    track->plugin_instance = nullptr;
-    editor_lock.unlock();
-    plugin->stop_processing();
-    plugin->shutdown();
-    pm_close_plugin(plugin);
-  }
+  if (track == nullptr)
+    return;
+  PluginInterface* plugin = nullptr;
+  editor_lock.lock();
+  plugin = track->plugin_instance;
+  track->plugin_instance = nullptr;
+  editor_lock.unlock();
+  close_plugin_instance(plugin);
 }
 
 double Engine::get_song_length() const {
@@ -1563,6 +1634,23 @@ double Engine::get_song_length() const {
 }
 
 void Engine::update_audio_visualization(float frame_rate) {
+  // Deferred plugin restart requests (restartComponent) are applied
+  // here on the UI thread, under the lock the audio thread holds
+  // while processing, never inside the plugin's own callback.
+  for (auto track : tracks) {
+    PluginInterface* plugin = track->plugin_instance;
+    if (plugin != nullptr && plugin->pending_restart_flags.load(std::memory_order_acquire) != 0) {
+      editor_lock.lock();
+      // Re-check under the lock: the plugin may have been replaced.
+      if (track->plugin_instance == plugin &&
+          plugin->pending_restart_flags.load(std::memory_order_acquire) != 0) {
+        if (WB_PLUG_FAIL(plugin->apply_pending_restart(audio_buffer_size, (double)audio_sample_rate)))
+          Log::error("Failed to apply plugin restart request on track {}", track->name);
+      }
+      editor_lock.unlock();
+    }
+  }
+
   double frame_rate_sec = 1.0 / (double)frame_rate;
   double buffer_duration_sec = audio_buffer_duration_ms / 1000.0;
   double speed = (double)frame_rate * std::max(frame_rate_sec, buffer_duration_sec);

@@ -25,10 +25,11 @@ struct VST3PluginWrapper;
 
 struct VST3Module {
   uint64_t hash;
+  std::string path;  // verify hash hits are really the same module
   VST3::Hosting::Module::Ptr mod_ptr;
-  Vector<PluginParamInfo> param_cache;  // Let's not waste memory by caching the parameter information
   uint32_t ref_count = 1;
-  VST3Module(uint64_t hash, VST3::Hosting::Module::Ptr&& mod) : hash(hash), mod_ptr(std::move(mod)) {
+  VST3Module(uint64_t hash, std::string path, VST3::Hosting::Module::Ptr&& mod)
+      : hash(hash), path(std::move(path)), mod_ptr(std::move(mod)) {
   }
 };
 
@@ -86,17 +87,29 @@ struct VST3PluginWrapper : public PluginInterface, public Steinberg::Vst::ICompo
   bool single_component_ = false;
   bool has_view_ = false;
 
-  Steinberg::Vst::IConnectionPoint* component_icp_;
-  Steinberg::Vst::IConnectionPoint* controller_icp_;
+  Steinberg::Vst::IConnectionPoint* component_icp_ = nullptr;
+  Steinberg::Vst::IConnectionPoint* controller_icp_ = nullptr;
+
+  // Lifecycle state, so shutdown/stop are idempotent and a partially
+  // initialized plugin can be torn down safely at any stage.
+  bool component_initialized_ = false;
+  bool controller_initialized_ = false;
+  bool initialized_ = false;
+  bool active_ = false;
+  bool processing_started_ = false;
+  bool setup_done_ = false;
+  bool connected_component_ = false;
+  bool connected_controller_ = false;
 
   std::optional<Steinberg::Vst::ConnectionProxy> component_cp_;
   std::optional<Steinberg::Vst::ConnectionProxy> controller_cp_;
   Vector<Steinberg::Vst::AudioBusBuffers> input_bus_buffers_;
   Vector<Steinberg::Vst::AudioBusBuffers> output_bus_buffers_;
   Steinberg::Vst::ParameterChanges input_param_changes_{};
+  Steinberg::Vst::ParameterChanges output_param_changes_{};
   VST3InputEventList input_events_;
   Steinberg::Vst::EventList output_events_;
-  Span<PluginParamInfo> params;
+  Vector<PluginParamInfo> params;  // own copy; module cache may be refreshed
 
   VST3PluginWrapper(
       uint64_t module_hash,
@@ -125,6 +138,7 @@ struct VST3PluginWrapper : public PluginInterface, public Steinberg::Vst::ICompo
   PluginResult start_processing() override;
   PluginResult stop_processing() override;
   void transfer_param(uint32_t param_id, double normalized_value) override;
+  PluginResult apply_pending_restart(uint32_t max_samples_per_block, double sample_rate) override;
   PluginResult process(PluginProcessInfo& process_info) override;
 
   bool has_view() const override;
@@ -137,6 +151,8 @@ struct VST3PluginWrapper : public PluginInterface, public Steinberg::Vst::ICompo
   }
 
   void disconnect_components_();
+  void refresh_param_cache_();
+  PluginResult resize_bus_buffers_();
 
   // Steinberg::Vst::IComponentHandler
   Steinberg::tresult PLUGIN_API beginEdit(Steinberg::Vst::ParamID id) override;

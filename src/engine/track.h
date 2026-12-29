@@ -122,6 +122,10 @@ struct Track {
 
   PluginHandler plugin_handler{ plugin_begin_edit, plugin_perform_edit, plugin_end_edit };
   PluginInterface* plugin_instance = nullptr;
+  // Candidate being set up by Engine::add_plugin_to_track; edit
+  // callbacks from it are accepted, callbacks from a replaced plugin
+  // are not. Cleared on commit and on setup failure.
+  PluginInterface* pending_plugin_instance = nullptr;
   uint32_t default_input_bus = 0;
   uint32_t default_output_bus = 0;
 

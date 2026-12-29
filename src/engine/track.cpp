@@ -785,7 +785,10 @@ void Track::process_track_messages(double time) {
         param_queue.push_back_value(0, msg.plugin_param_change.id, msg.plugin_param_change.value);
         break;
       case TrackMessage::PluginParamChange:
-        msg.plugin_param_change.plugin->transfer_param(msg.plugin_param_change.id, msg.plugin_param_change.value);
+        // Drop edits queued for a plugin that has since been replaced
+        // or removed; the pointer in the message may already be freed.
+        if (msg.plugin_param_change.plugin != nullptr && msg.plugin_param_change.plugin == plugin_instance)
+          msg.plugin_param_change.plugin->transfer_param(msg.plugin_param_change.id, msg.plugin_param_change.value);
         break;
       case TrackMessage::MidiNoteOn:
         midi_event_list.push_event({
@@ -819,7 +822,8 @@ void Track::process_track_messages(double time) {
 }
 
 PluginResult Track::plugin_begin_edit(void* userdata, PluginInterface* plugin, uint32_t param_id) {
-  Track* track = (Track*)userdata;
+  if (userdata == nullptr || plugin == nullptr)
+    return PluginResult::Failed;
   Log::debug("beginEdit called ({})", param_id);
   return PluginResult::Ok;
 }
@@ -827,6 +831,8 @@ PluginResult Track::plugin_begin_edit(void* userdata, PluginInterface* plugin, u
 PluginResult
 Track::plugin_perform_edit(void* userdata, PluginInterface* plugin, uint32_t param_id, double normalized_value) {
   Track* track = (Track*)userdata;
+  if (track == nullptr || plugin == nullptr || (plugin != track->plugin_instance && plugin != track->pending_plugin_instance))
+    return PluginResult::Failed;
   track->track_msg_queue.push({
     .type = TrackMessage::PluginParamChange,
     .plugin_param_change = {
@@ -839,7 +845,8 @@ Track::plugin_perform_edit(void* userdata, PluginInterface* plugin, uint32_t par
 }
 
 PluginResult Track::plugin_end_edit(void* userdata, PluginInterface* plugin, uint32_t param_id) {
-  Track* track = (Track*)userdata;
+  if (userdata == nullptr || plugin == nullptr)
+    return PluginResult::Failed;
   Log::debug("endEdit called ({})", param_id);
   return PluginResult::Ok;
 }

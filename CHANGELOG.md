@@ -13,6 +13,83 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 00:47 WIB — P0 WB-008: siklus hidup plugin
+
+Basis: master `7a8175b`. Tetap C++, master fork saja.
+
+### Diperbaiki
+
+- WB-008 `src/plughost/plugin_lifecycle.h` (baru) +
+  `src/engine/engine.cpp`: kandidat plugin disetup penuh sebelum
+  commit ke track. Gagal init, query/aktivasi bus, init_processing,
+  atau start_processing menutup kandidat saja dan plugin lama tetap
+  jalan; sukses menukar di bawah editor_lock lalu menutup plugin
+  yang diganti. Handler dipasang sebelum init. Penutupan terpusat
+  melepas handler, menutup editor window, stop, shutdown, close.
+- WB-008 `src/engine/engine.cpp`: `delete_track` tunggal dan range
+  (stub lama) kini benar dengan bounds dan menutup plugin sebelum
+  track dihapus; `clear_all` melepas semua track di bawah lock lalu
+  menutup plugin di luar lock.
+- WB-008 `src/engine/track.cpp/.h`: pesan param-change antrean untuk
+  plugin yang sudah diganti/dihapus dibuang; callback edit menolak
+  userdata/plugin null dan plugin yang bukan instance aktif/kandidat.
+- WB-008 `src/plughost/vst3host.cpp/.h`,
+  `src/plughost/plugin_interface.h`: state lifecycle eksplisit,
+  shutdown/stop idempoten dan aman dari partial init, handler
+  default null, process clamp input+output bus, ProcessData
+  zero-init dengan outputParameterChanges, transfer_param cek queue
+  null + clamp nilai + offset awal block, getEvent bounds benar,
+  resizeView/queryInterface/handler guard null, param cache milik
+  wrapper, modul cache verifikasi path dan refcount, controller
+  gagal dibuat = gagal open, plugin kSample64-only ditolak bersih.
+  `restartComponent` ditunda ke UI thread lewat
+  `Engine::update_audio_visualization`: latency/IO/routing restart
+  processing dan refresh param; reload component tetap
+  kNotImplemented dan dicatat di BUGS.md.
+- WB-008 `src/plughost/plugin_manager.cpp`: scan try/catch per
+  modul/kelas, terminate hanya sesudah initialize sukses, validasi
+  bus count, DB RAII, dan jurnal crash blacklist
+  (`plugin_scan_in_progress.txt` -> `plugin_scan_blacklist.txt`)
+  agar modul yang menjatuhkan scan tidak crash-loop di rescan
+  berikutnya. Scan masih in-process; sandbox belum ada.
+- WB-011 `BUGS.md`: baris basi test_project kosong dibersihkan.
+- `CMakeLists.txt`, `test/CMakeLists.txt`: daftarkan header dan test
+  baru.
+
+### Ditambah
+
+- `test/test_plugin_lifecycle.cpp`: transaksi install gagal
+  (plugin lama utuh) dan sukses (lama ditutup sekali sesudah
+  commit), range delete track, bounds bus/offset param,
+  klasifikasi restart, jurnal scan blacklist sesudah crash simulasi.
+
+### Verifikasi
+
+- Compile terisolasi ASan+UBSan
+  `test/catch_amalgamated.cpp + test/test_plugin_lifecycle.cpp +
+  test/test_vector.cpp + test/test_queue.cpp` lulus:
+  **316 assertions dalam 16 test cases, semua passed**
+  (267 assertions lama + 49 baru).
+- `test/test_project.cpp` tidak diubah ronde ini dan tidak
+  dijalankan ulang; verifikasi sebelumnya 144 assertions tetap
+  tercatat di entri WB-002. Build penuh CMake dan VST3 SDK nyata
+  tidak tersedia terpasang di mesin ini, jadi engine/VST3 host
+  belum compile-verified di sini.
+- Windows Camila belum teruji: build MSVC, ganti/hapus track
+  berplugin, editor resize, restart latency plugin, dan scan
+  dengan plugin rusak masih harus dibuktikan di mesinnya.
+
+### Masih open sesudah ronde ini
+
+WB-005, WB-007, WB-008 (sebagian: sandbox scan + reload component),
+WB-009 (sebagian), WB-010, WB-011 (sebagian), WB-012 s/d WB-019.
+Detail di `BUGS.md`.
+
+Langkah P0 berikutnya yang disarankan: WB-009 save atomik, terakhir
+WB-005/WB-007 threading.
+
+---
+
 ## 2026-12-30 00:34 WIB — P0 WB-002/WB-006: validasi project file dan plugin DB
 
 Basis: master `e332aad`. Tetap C++, master fork saja.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "core/audio_buffer.h"
 #include "core/common.h"
 #include "engine/event_list.h"
@@ -108,8 +110,11 @@ struct PluginInterface {
   SDL_Window* window_handle = nullptr;
   int last_window_x;
   int last_window_y;
-  void* handler_userdata;
-  PluginHandler* handler;
+  void* handler_userdata = nullptr;
+  PluginHandler* handler = nullptr;
+  // Restart flags requested by the plugin (see plugin_lifecycle.h),
+  // applied later on the UI thread, never inside the plugin callback.
+  std::atomic<uint32_t> pending_restart_flags{ 0 };
   PluginFormat format;
   bool is_plugin_valid = false;
 
@@ -143,6 +148,12 @@ struct PluginInterface {
   virtual PluginResult start_processing() = 0;
   virtual PluginResult stop_processing() = 0;
   virtual void transfer_param(uint32_t param_id, double normalized_value) = 0;
+  // Apply a deferred restartComponent request. Called on the UI thread
+  // with the engine edit lock held. Default: nothing to apply.
+  virtual PluginResult apply_pending_restart(uint32_t max_samples_per_block, double sample_rate) {
+    pending_restart_flags.store(0, std::memory_order_release);
+    return PluginResult::Unsupported;
+  }
   virtual PluginResult process(PluginProcessInfo& process_info) = 0;
 
   // UI (the not fun stuff)

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <memory>
 #include <ranges>
 
 #include "core/byte_buffer.h"
@@ -16,6 +17,7 @@
 #include "extern/xxhash.h"
 #include "path_def.h"
 #include "plugin_info_codec.h"
+#include "plugin_lifecycle.h"
 #include "vst3host.h"
 
 namespace ldb = leveldb;
@@ -54,11 +56,20 @@ static ldb::DB* open_plugin_db() {
 }
 
 static bool scan_vst3_plugins() {
-  ldb::DB* db = open_plugin_db();
+  std::unique_ptr<ldb::DB> db{ open_plugin_db() };
   if (db == nullptr)
     return false;
 
   Log::debug("Begin scanning VST3 plugins");
+
+  // In-process scanning runs third-party module code. The journal
+  // records the module being loaded so a module that crashes the scan
+  // is blacklisted on the next scan instead of crashing every rescan.
+  PluginScanJournal journal(path_def::wbpath);
+  if (!journal.begin_scan())
+    Log::warn("Cannot prepare plugin scan journal; crash blacklist unavailable");
+  for (const auto& path : journal.blacklisted)
+    Log::warn("Skipping blacklisted VST3 module {} (delete plugin_scan_blacklist.txt to retry)", path);
 
   VST3::Hosting::Module::PathList path_list = VST3::Hosting::Module::getModulePaths();
   ldb::WriteBatch batch;
@@ -67,63 +78,100 @@ static bool scan_vst3_plugins() {
   char key[sizeof(XXH128_hash_t)]{};
 
   for (auto& path : path_list) {
-    Log::info("Testing VST3 module: {}", path);
-
-    VST3::Hosting::Module::Ptr module = VST3::Hosting::Module::create(path, error);
-    if (!module) {
-      Log::error("Cannot load VST3 module: {}", path);
-      Log::error("Reason: {}", error);
+    if (journal.is_blacklisted(std::filesystem::path(path))) {
+      Log::warn("Skipping blacklisted VST3 module: {}", path);
       continue;
     }
+    Log::info("Testing VST3 module: {}", path);
+    if (!journal.mark_in_progress(std::filesystem::path(path)))
+      Log::warn("Cannot write plugin scan marker for {}", path);
 
-    const VST3::Hosting::PluginFactory& factory = module->getFactory();
-    for (auto& class_info : factory.classInfos()) {
-      if (class_info.category() != kVstAudioEffectClass)
+    try {
+      VST3::Hosting::Module::Ptr module = VST3::Hosting::Module::create(path, error);
+      if (!module) {
+        Log::error("Cannot load VST3 module: {}", path);
+        Log::error("Reason: {}", error);
+        journal.clear_in_progress();
         continue;
-
-      const VST3::UID& id = class_info.ID();
-      Steinberg::IPtr<vst::IComponent> component(factory.createInstance<vst::IComponent>(id));
-      if (component == nullptr)
-        continue;  // Skip this class
-      if (component->initialize(get_vst3_host_application()) != Steinberg::kResultOk)
-        continue;
-
-      uint32_t flags = 0;
-      const auto& subcategories = class_info.subCategories();
-      XXH128_hash_t hash = XXH3_128bits(id.data(), sizeof(VST3::UID::TUID));  // Create the key
-      bool has_audio_input = component->getBusCount(vst::MediaTypes::kAudio, vst::BusDirections::kInput) > 0;
-      bool has_audio_output = component->getBusCount(vst::MediaTypes::kAudio, vst::BusDirections::kOutput) > 0;
-      bool is_effect = has_audio_output && has_audio_input;
-      bool is_instrument =
-          has_audio_output && component->getBusCount(vst::MediaTypes::kEvent, vst::BusDirections::kInput) > 0;
-
-      for (auto& subcategory : class_info.subCategories()) {
-        if (is_effect && subcategory == "Fx")
-          flags |= PluginFlags::Effect;
-        if (is_instrument && subcategory == "Instrument")
-          flags |= PluginFlags::Instrument;
-        if (has_audio_input && !has_audio_output && subcategory == "Analyzer")
-          flags |= PluginFlags::Analyzer;
       }
 
-      value_buf.reset();
-      encode_plugin_info(
-          value_buf, std::string_view((const char*)id.data(), sizeof(VST3::UID::TUID)),
-          class_info.name(), class_info.vendor(), class_info.version(), path, flags, PluginFormat::VST3);
-      std::memcpy(key, &hash, sizeof(XXH128_hash_t));
-      batch.Put(ldb::Slice(key, sizeof(XXH128_hash_t)), ldb::Slice((char*)value_buf.data(), value_buf.position()));
+      const VST3::Hosting::PluginFactory& factory = module->getFactory();
+      for (auto& class_info : factory.classInfos()) {
+        if (class_info.category() != kVstAudioEffectClass)
+          continue;
 
-      // Log information
-      Log::info("Found class!");
-      Log::info("ID: {}", class_info.ID().toString());
-      Log::info("Name: {}", class_info.name());
-      Log::info("Vendor: {}", class_info.vendor());
-      Log::info("Version: {}", class_info.version());
-      Log::info("Subcategories: {}", fmt::join(subcategories, ", "));
+        try {
+          const VST3::UID& id = class_info.ID();
+          Steinberg::IPtr<vst::IComponent> component(factory.createInstance<vst::IComponent>(id));
+          if (component == nullptr)
+            continue;  // Skip this class
+          if (component->initialize(get_vst3_host_application()) != Steinberg::kResultOk) {
+            // terminate() is only for a successfully initialized
+            // component; releasing the reference is the cleanup here.
+            Log::error("Cannot initialize VST3 component {} in {}", class_info.name(), path);
+            component.reset();
+            continue;
+          }
 
-      component->terminate();
+          int32_t audio_input_buses = component->getBusCount(vst::MediaTypes::kAudio, vst::BusDirections::kInput);
+          int32_t audio_output_buses = component->getBusCount(vst::MediaTypes::kAudio, vst::BusDirections::kOutput);
+          int32_t event_input_buses = component->getBusCount(vst::MediaTypes::kEvent, vst::BusDirections::kInput);
+          if (audio_input_buses < 0 || audio_output_buses < 0 || event_input_buses < 0 ||
+              class_info.name().empty()) {
+            Log::error("Skipping VST3 component with invalid bus counts or name in {}", path);
+            component->terminate();
+            component.reset();
+            continue;
+          }
+
+          uint32_t flags = 0;
+          const auto& subcategories = class_info.subCategories();
+          XXH128_hash_t hash = XXH3_128bits(id.data(), sizeof(VST3::UID::TUID));  // Create the key
+          bool has_audio_input = audio_input_buses > 0;
+          bool has_audio_output = audio_output_buses > 0;
+          bool is_effect = has_audio_output && has_audio_input;
+          bool is_instrument = has_audio_output && event_input_buses > 0;
+
+          for (auto& subcategory : class_info.subCategories()) {
+            if (is_effect && subcategory == "Fx")
+              flags |= PluginFlags::Effect;
+            if (is_instrument && subcategory == "Instrument")
+              flags |= PluginFlags::Instrument;
+            if (has_audio_input && !has_audio_output && subcategory == "Analyzer")
+              flags |= PluginFlags::Analyzer;
+          }
+
+          value_buf.reset();
+          encode_plugin_info(
+              value_buf, std::string_view((const char*)id.data(), sizeof(VST3::UID::TUID)),
+              class_info.name(), class_info.vendor(), class_info.version(), path, flags, PluginFormat::VST3);
+          std::memcpy(key, &hash, sizeof(XXH128_hash_t));
+          batch.Put(ldb::Slice(key, sizeof(XXH128_hash_t)), ldb::Slice((char*)value_buf.data(), value_buf.position()));
+
+          // Log information
+          Log::info("Found class!");
+          Log::info("ID: {}", class_info.ID().toString());
+          Log::info("Name: {}", class_info.name());
+          Log::info("Vendor: {}", class_info.vendor());
+          Log::info("Version: {}", class_info.version());
+          Log::info("Subcategories: {}", fmt::join(subcategories, ", "));
+
+          if (component->terminate() != Steinberg::kResultOk)
+            Log::warn("VST3 component {} did not terminate cleanly", class_info.name());
+          component.reset();
+        } catch (const std::exception& e) {
+          Log::error("Skipping VST3 class in {} after exception: {}", path, e.what());
+        } catch (...) {
+          Log::error("Skipping VST3 class in {} after unknown exception", path);
+        }
+      }
+    } catch (const std::exception& e) {
+      Log::error("Skipping VST3 module {} after exception: {}", path, e.what());
+    } catch (...) {
+      Log::error("Skipping VST3 module {} after unknown exception", path);
     }
 
+    journal.clear_in_progress();
     Log::info("-------------------------------");
   }
 
@@ -135,7 +183,6 @@ static bool scan_vst3_plugins() {
 
   Log::debug("Completed scanning of VST3 plugin");
 
-  delete db;
   return status.ok();
 }
 
@@ -295,10 +342,16 @@ void pm_close_plugin(PluginInterface* plugin) {
   if (plugin == nullptr)
     return;
   switch (plugin->format) {
-    case PluginFormat::Native: break;
     case PluginFormat::VST3: vst3_close_plugin(plugin); break;
+    case PluginFormat::Native:
     default:
-      Log::error("Cannot close plugin with unknown format {}", (uint32_t)plugin->format);
+      // No native host exists, so there is no allocator that owns this
+      // wrapper. Shut it down rather than leaking it silently; the
+      // wrapper allocation itself cannot be reclaimed here.
+      Log::error("Closing plugin with unimplemented format {}", (uint32_t)plugin->format);
+      plugin->set_handler(nullptr, nullptr);
+      plugin->stop_processing();
+      plugin->shutdown();
       break;
   }
 }

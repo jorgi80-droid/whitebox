@@ -163,6 +163,7 @@ set(WB_SOURCES
     "src/plughost/plugin_interface.h"
     "src/plughost/plugin_manager.cpp"
     "src/plughost/plugin_info_codec.h"
+    "src/plughost/plugin_lifecycle.h"
     "src/plughost/plugin_manager.h"
     "src/plughost/vst3host.cpp"
     "src/plughost/vst3host.h"

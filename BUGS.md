@@ -13,12 +13,13 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 00:34 WIB
+Terakhir diperbarui: 2026-12-30 00:47 WIB
 
 ## Ringkasan status
 
 - Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-020.
-- Sebagian: WB-009 (note invalid saat load), WB-011.
+- Sebagian: WB-008 (sandbox scan + reload component), WB-009
+  (note invalid saat load), WB-011.
 - Masih open: WB-005, WB-007, WB-008, WB-009, WB-010,
   WB-012, WB-013, WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
 
@@ -131,13 +132,49 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   UI bisa hang bila audio thread berhenti.
 
 ### WB-008 — Siklus hidup plugin bocor dan kegagalan ditelan
-- Severity: sedang-tinggi. Status: open.
-- File: `src/engine/engine.cpp`, `src/plughost/vst3host.cpp`.
-- Masalah: plugin lama ditimpa tanpa ditutup, hapus track tidak menutup
-  plugin, gagal init/activate hanya di-log lalu plugin tetap dipasang,
-  VST3 output bus tanpa bounds, `transfer_param` tanpa cek null,
-  `restartComponent` kNotImplemented, scan plugin in-process tanpa
-  sandbox/blacklist.
+- Severity: sedang-tinggi. Status: sebagian fixed 2026-12-30 00:47 WIB;
+  sisa sandbox scan dan reload component masih open (lihat bawah).
+- File: `src/engine/engine.cpp`, `src/engine/track.cpp`,
+  `src/plughost/plugin_lifecycle.h`, `src/plughost/plugin_interface.h`,
+  `src/plughost/vst3host.cpp`, `src/plughost/plugin_manager.cpp`.
+- Masalah awal: plugin lama ditimpa tanpa ditutup, hapus track tidak
+  menutup plugin, gagal init/activate hanya di-log lalu plugin tetap
+  dipasang, VST3 output bus tanpa bounds, `transfer_param` tanpa cek
+  null, `restartComponent` kNotImplemented, scan plugin in-process
+  tanpa sandbox/blacklist.
+- Fix 2026-12-30 00:47 WIB: kandidat plugin disetup penuh sebelum commit ke track;
+  gagal init/bus/init_processing/start_processing menutup kandidat
+  saja dan plugin lama tetap jalan, sukses menutup plugin yang
+  diganti sesudah swap di bawah editor_lock. Penutupan terpusat:
+  handler dilepas dulu, editor window ditutup, stop, shutdown, close.
+  `delete_track` (tunggal dan range, dengan bounds) dan `clear_all`
+  menutup plugin sebelum track dihapus; pesan param-change antrean
+  untuk plugin yang sudah diganti/dihapus dibuang, handler userdata
+  tidak lagi menunjuk track mati. VST3: state lifecycle eksplisit,
+  shutdown/stop idempoten dan aman dari partial init, refcount
+  single-component tetap terminate sekali + release per interface,
+  process clamp kedua arah bus + ProcessData zero-init +
+  outputParameterChanges, transfer_param cek queue null dan clamp
+  nilai, getEvent bounds, handler/resizeView/queryInterface guard
+  null, param cache milik wrapper sendiri, modul cache verifikasi
+  path + refcount guard, controller gagal dibuat = gagal open.
+  `restartComponent` ditunda ke UI thread: latency/IO/routing
+  restart processing, param refresh cache; reload component
+  dikembalikan kNotImplemented dan dilog, belum diimplementasikan.
+  Scan: try/catch per modul/kelas, terminate hanya sesudah
+  initialize sukses, bus count divalidasi, dan jurnal crash
+  (`plugin_scan_in_progress.txt` -> `plugin_scan_blacklist.txt`)
+  mem-blacklist modul yang menjatuhkan scan sebelumnya agar tidak
+  crash-loop tiap rescan; hapus file blacklist untuk mencoba lagi.
+- Sisa open: scan masih in-process, jadi crash pertama dari modul
+  rusak tetap menjatuhkan host (sandbox proses terpisah belum ada);
+  reload component belum diimplementasikan; entri DB basi tidak
+  di-prune otomatis. Karena itu WB-008 belum fixed penuh.
+- Verifikasi: `test/test_plugin_lifecycle.cpp` baru (transaksi
+  install gagal/sukses, range delete, bounds bus/offset, klasifikasi
+  restart, jurnal blacklist) + test vector/queue lama, ASan+UBSan
+  lulus (lihat CHANGELOG). VST3 nyata dan Windows Camila belum
+  terverifikasi.
 
 ### WB-009 — Project save tidak atomik dan kehilangan data
 - Severity: tinggi. Status: open.
@@ -158,13 +195,16 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   null; BPM/sample-rate 0 division by zero; RingBuffer lama rusak
   (pop mengembalikan tipe salah, size naik saat pop, tanpa destructor).
 
-### WB-011 — Test tipis, test project kosong, CI tanpa sanitizer
-- Severity: sedang. Status: sebagian fixed 2026-12-30 00:18 WIB, test_project diisi 2026-12-30 00:34 WIB.
+### WB-011 — Test tipis dan CI tanpa sanitizer
+- Severity: sedang. Status: sebagian fixed 2026-12-30 00:18 WIB,
+  test_project diisi 2026-12-30 00:34 WIB, test lifecycle plugin
+  ditambah 2026-12-30 00:47 WIB.
 - File: `test/`, `.github/workflows/cmake-multi-platform.yml`.
-- Sudah: test_vector compile lagi (WB-020), test lifetime Vector dan
-  test LocalQueue ditambah.
-- Masih: `test_project.cpp` kosong (TODO), tidak ada test engine,
-  project round-trip, plugin host, audio callback, threading;
+- Sudah: test_vector compile lagi (WB-020), test lifetime Vector,
+  test LocalQueue, test project/DB validation, dan test logika
+  lifecycle plugin (transaksi install, jurnal scan) ditambah.
+- Masih: tidak ada test engine end-to-end, project round-trip penuh,
+  plugin host dengan VST3 nyata, audio callback, threading;
   CI tanpa ASan/UBSan dan macOS.
 
 ### WB-020 — test_vector tidak compile, typo makro memmove
