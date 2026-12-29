@@ -1,0 +1,209 @@
+# BUGS — Whitebox
+
+Daftar bug yang diketahui di fork `jorgi80-droid/whitebox` (master).
+Sumber awal: audit kode 2026-12-29 terhadap head `5eb0fa2`.
+
+Aturan log (keputusan Camila, 2026-12-30):
+
+- Setiap bug punya ID stabil `WB-xxx`, severity, status, dan file terkait.
+- Bug yang selesai **ditandai fixed dengan tanggal dan jam WIB**, tidak
+  dihapus tanpa jejak.
+- Setiap perubahan kode juga dicatat di `CHANGELOG.md` dalam commit yang
+  sama, dengan tanggal, jam WIB, file yang disentuh, dan cara verifikasi.
+- Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
+  Windows Camila ditulis apa adanya.
+
+Terakhir diperbarui: 2026-12-30 00:18 WIB
+
+## Ringkasan status
+
+- Fixed ronde ini: WB-001, WB-003, WB-004, WB-020.
+- Sebagian: WB-011.
+- Masih open: WB-002, WB-005, WB-006, WB-007, WB-008, WB-009, WB-010,
+  WB-012, WB-013, WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
+
+Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
+`clips.end()` tidak terbukti (lower_bound custom clamp ke elemen
+terakhir), jadi tidak didaftarkan sebagai bug.
+
+---
+
+## P0 — crash, kehilangan data, bunyi hilang
+
+### WB-001 — Audio clip hilang bila track punya plugin
+- Severity: kritis. Status: **fixed 2026-12-30 00:18 WIB**.
+- File: `src/engine/track.cpp` (`Track::process`).
+- Masalah: plugin diproses dari effect_buffer kosong ke output sebelum
+  sampler merender clip ke effect_buffer, jadi clip tidak pernah sampai
+  output dan efek menerima silence.
+- Fix: effect_buffer dibersihkan dulu, sampler render clip ke
+  effect_buffer, baru plugin memproses effect_buffer ke output;
+  gain/meter tetap di output.
+- Verifikasi: diff urutan blok ditinjau; test container lulus (lihat
+  CHANGELOG). Build penuh dan dengar clip dengan VST3 di Windows Camila
+  **belum terverifikasi**.
+
+### WB-002 — File project rusak bisa crash
+- Severity: kritis. Status: open.
+- File: `src/engine/project.cpp`, `src/core/serdes.h`.
+- Masalah: `asset_id` tanpa cek bounds, alokasi null tak dicek, clip
+  nullptr tertinggal, type asing `WB_UNREACHABLE()`, msgpack unpack
+  tanpa try/catch, assert tipe hilang di Release.
+
+### WB-003 — LocalQueue::reserve mengacaukan pointer, back() salah
+- Severity: tinggi. Status: **fixed 2026-12-30 00:18 WIB**.
+- File: `src/core/queue.h`.
+- Masalah: offset read/write dihitung ulang sesudah pointer data
+  diganti sehingga garbage; `back()` mengembalikan past-the-end;
+  pertumbuhan kapasitas 1 tidak pernah membesar.
+- Fix: simpan offset sebelum ganti data, `back()` = elemen terakhir,
+  pertumbuhan selalu minimal +1.
+- Verifikasi: `test/test_queue.cpp` baru, lulus ASan/UBSan.
+
+### WB-004 — wb::Vector melanggar lifetime objek
+- Severity: tinggi. Status: **fixed 2026-12-30 00:18 WIB**.
+- File: `src/core/vector.h`.
+- Masalah: placement-new di atas objek hidup saat emplace/erase,
+  destructor objek lama dilewati saat grow/reserve, copy-grow
+  double-construct, `resize(size, default)` tidak mengubah size,
+  copy-assign dari kosong meninggalkan data basi,
+  `erase(begin, end)` tidak bisa sampai akhir, count erase tak divalidasi,
+  `expand_capacity` bisa realloc menyusut.
+- Fix: destroy sebelum placement-new di semua jalur shift/grow/erase,
+  copy-grow hanya menyalin dua potong yang benar, resize menetapkan
+  size, copy-assign kosong mengosongkan tujuan, erase range menerima
+  end == akhir, count di-clamp, expand_capacity hanya tumbuh.
+- Verifikasi: test lifetime counting di `test/test_vector.cpp`,
+  lulus ASan/UBSan.
+
+### WB-005 — Race UI vs audio thread
+- Severity: tinggi. Status: open.
+- File: `src/engine/engine.cpp`, `src/engine/project.cpp`.
+- Masalah: `clear_all`, `set_audio_channel_config`, dan load project
+  mengubah tracks/buffer tanpa lock yang sama dengan audio thread.
+
+### WB-006 — Plugin DB kosong/rusak bisa crash/overflow
+- Severity: tinggi. Status: open.
+- File: `src/plughost/plugin_manager.cpp`, `src/plughost/vst3host.cpp`.
+- Masalah: status `db->Get` diabaikan, decode tanpa bounds/versi,
+  memcpy UID/descriptor 16 byte tanpa cek ukuran, DB gagal dibuka
+  berujung null deref di Release.
+
+### WB-007 — Spinlock, logging, dan queue hang di jalur audio/UI
+- Severity: sedang-tinggi. Status: open.
+- File: `src/engine/engine.cpp`, `src/engine/track.cpp`,
+  `src/core/queue.h`.
+- Masalah: spinlock dipegang selama seluruh proses audio; makro
+  `_NDEBUG` salah sehingga debug log selalu aktif termasuk di audio
+  thread; queue pesan track kapasitas 64 push spin tanpa batas,
+  UI bisa hang bila audio thread berhenti.
+
+### WB-008 — Siklus hidup plugin bocor dan kegagalan ditelan
+- Severity: sedang-tinggi. Status: open.
+- File: `src/engine/engine.cpp`, `src/plughost/vst3host.cpp`.
+- Masalah: plugin lama ditimpa tanpa ditutup, hapus track tidak menutup
+  plugin, gagal init/activate hanya di-log lalu plugin tetap dipasang,
+  VST3 output bus tanpa bounds, `transfer_param` tanpa cek null,
+  `restartComponent` kNotImplemented, scan plugin in-process tanpa
+  sandbox/blacklist.
+
+### WB-009 — Project save tidak atomik dan kehilangan data
+- Severity: tinggi. Status: open.
+- File: `src/engine/project.cpp`.
+- Masalah: file di-truncate sebelum serialisasi dan error tulis
+  diabaikan; speed clip, solo/active, main volume, plugin/input track
+  tidak tersimpan benar; asset tak terdaftar diam-diam jadi indeks 0;
+  note MIDI invalid saat load menggeser/menghilangkan note valid.
+
+### WB-010 — Bounds API engine dan kandidat crash runtime
+- Severity: sedang. Status: open (sebagian kandidat, perlu runtime).
+- File: `src/engine/engine.cpp`, `src/engine/track.cpp`,
+  `src/core/queue.h`.
+- Masalah: indeks track/clip hanya assert atau tanpa cek; record thread
+  bisa menimpa thread joinable; `recorded_samples` deref tanpa cek
+  null; BPM/sample-rate 0 division by zero; RingBuffer lama rusak
+  (pop mengembalikan tipe salah, size naik saat pop, tanpa destructor).
+
+### WB-011 — Test tipis, test project kosong, CI tanpa sanitizer
+- Severity: sedang. Status: sebagian fixed 2026-12-30 00:18 WIB.
+- File: `test/`, `.github/workflows/cmake-multi-platform.yml`.
+- Sudah: test_vector compile lagi (WB-020), test lifetime Vector dan
+  test LocalQueue ditambah.
+- Masih: `test_project.cpp` kosong (TODO), tidak ada test engine,
+  project round-trip, plugin host, audio callback, threading;
+  CI tanpa ASan/UBSan dan macOS.
+
+### WB-020 — test_vector tidak compile, typo makro memmove
+- Severity: tinggi (memblokir test). Status: **fixed 2026-12-30 00:18 WIB**.
+- File: `test/test_vector.cpp`, `src/core/algorithm.h`.
+- Masalah: test memanggil `vec.erase(3)` padahal API `erase(T*)`;
+  makro non-MSVC tertulis `WB_BUIlTIN_MEMMOVE` sehingga
+  `WB_BUILTIN_MEMMOVE` tidak terdefinisi di Linux/GCC.
+- Fix: test memakai `erase_at(...)`, typo makro diperbaiki.
+- Verifikasi: baseline gagal compile dengan error tersebut; sesudah
+  fix test container compile dan lulus ASan/UBSan.
+
+## P1 — Driver audio
+
+### WB-012 — PulseAudio Linux output-only dan belum selesai
+- Severity: tinggi (Linux). Status: open.
+- File: `src/engine/audio_io_pulseaudio.cpp`.
+- Masalah: tidak ada stream record sehingga recording tidak berfungsi;
+  `start()` selalu return false dan pemanggil mengabaikannya;
+  sample rate 48000 salah dipetakan ke 44100; default device diasumsikan
+  index-1 dan rescan menduplikat daftar; write callback mengabaikan
+  nbytes (risiko overrun); prioritas thread dan disconnect diabaikan.
+
+### WB-013 — WASAPI Windows: channel tertukar, close bisa hang
+- Severity: tinggi (Windows). Status: open.
+- File: `src/engine/audio_io_wasapi.cpp`, `src/engine/audio_io.cpp`.
+- Masalah: max input/output channel tertukar; exclusive channel_count
+  tidak diset dan exclusive dimatikan di UI; close menunggu event
+  INFINITE tanpa sinyal bangun sehingga join bisa hang; deteksi format
+  shared hanya dari GUID SubFormat; banyak HRESULT diabaikan termasuk
+  default device yang bisa null-deref; input beda sample rate tidak
+  ditangani.
+
+### WB-014 — Realtime-unsafe di thread audio
+- Severity: sedang. Status: open.
+- File: `src/engine/engine.cpp`, `src/engine/audio_io_wasapi.cpp`.
+- Masalah: record queue bisa memblokir thread audio, malloc dan assert
+  format di thread WASAPI, format non-F32 tetap diproses salah di
+  Release.
+
+### WB-015 — Settings audio tidak round-trip dengan benar
+- Severity: sedang. Status: open.
+- File: `src/config.cpp`, `src/ui/settings.cpp`.
+- Masalah: `input_device_id` tersimpan dari ID output; ID device hasil
+  `std::hash` tidak dijamin stabil antar-build; exclusive dan format
+  tidak disimpan; pause/stop audio engine kosong; engine hardcode
+  2 in / 2 out tanpa routing channel; tidak ada latency compensation.
+
+## Stub / fitur belum ada
+
+### WB-016 — Export audio masih stub
+- Severity: sedang. Status: open.
+- File: `src/ui/export_audio_dlg.cpp`.
+- Masalah: dialog menawarkan WAV/AIFF/MP3/Ogg/FLAC tetapi Start hanya
+  mengubah flag, progress selalu 0, tidak ada renderer.
+
+### WB-017 — MIDI device/controller belum ada
+- Severity: sedang. Status: open.
+- File: `src/ui/settings.cpp`.
+- Masalah: tab Settings MIDI hanya tombol TODO; tidak ada MIDI device
+  I/O di semua platform.
+
+### WB-018 — ASIO dan CoreAudio belum diimplementasikan
+- Severity: sedang. Status: open.
+- File: `src/engine/audio_io.h`, `src/engine/audio_io.cpp`.
+- Masalah: enum bertanda Unimplemented, tipe lain kena assert;
+  macOS tidak punya backend dan default type tak terinisialisasi.
+  ALSA/JACK/PipeWire juga tidak ada di master.
+
+### WB-019 — CLAP, automation, dan stub UI lain
+- Severity: rendah-sedang. Status: open.
+- File: `src/plughost/`, `src/ui/env_editor.cpp`, `src/ui/settings.cpp`,
+  `src/ui/mixer.cpp`.
+- Masalah: tidak ada CLAP host; automation/envelope belum terbukti
+  end-to-end; General settings hanya tombol Test; menu Open/Save mixer
+  state tanpa handler terbukti.

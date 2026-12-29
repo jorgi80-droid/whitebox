@@ -121,16 +121,23 @@ struct Vector {
   inline Vector<T>& operator=(const Vector<T>& other)
     requires std::copyable<T>
   {
-    if (other.size_ == 0 || other.data_ == nullptr)
+    if (this == &other)
       return *this;
+    if (other.size_ == 0 || other.data_ == nullptr) {
+      // Assigning an empty vector must empty the destination too,
+      // not leave stale elements behind.
+      clear();
+      return *this;
+    }
     uint32_t other_size = other.size();
     if constexpr (std::is_trivially_copyable_v<T>) {
-      if (other_size != size_) {
+      if (other_size > capacity_) {
         destroy_();
         data_ = (T*)std::malloc(other_size * sizeof(T));
-        size_ = other_size;
+        assert(data_ != nullptr);
         capacity_ = other_size;
       }
+      size_ = other_size;
       std::memcpy(data_, other.data_, other_size * sizeof(T));
     } else {
       if (other_size != size_)
@@ -203,8 +210,10 @@ struct Vector {
         if constexpr (std::is_move_constructible_v<T>) {
           move_initialize_n(new_data, data_, at);
           move_initialize_n(new_data + at + 1, data_ + at, size_ - at);
+          // Destroy the moved-from originals before freeing storage.
+          destroy_n(data_, size_);
         } else if constexpr (std::is_copy_constructible_v<T>) {
-          copy_initialize_n(new_data, data_, size_);
+          copy_initialize_n(new_data, data_, at);
           copy_initialize_n(new_data + at + 1, data_ + at, size_ - at);
           destroy_n(data_, size_);
         }
@@ -217,14 +226,26 @@ struct Vector {
       return data_ + at;
     }
 
+    if (at == size_) {
+      // Appending: nothing to shift, slot is uninitialized.
+      size_++;
+      return data_ + at;
+    }
+
     if constexpr (std::is_trivially_move_constructible_v<T> || std::is_trivially_copy_constructible_v<T>) {
       WB_BUILTIN_MEMMOVE(data_ + at + 1, data_ + at, (size_ - at) * sizeof(T));
     } else if constexpr (std::is_move_constructible_v<T>) {
+      // Shift right from the back. Each destination slot is either
+      // uninitialized (first step) or was already destroyed as the
+      // source of the previous step, so placement-new never runs
+      // over a live object. The slot at `at` ends up destroyed,
+      // ready for the caller to construct into.
       T* src = data_ + size_ - 1;
       T* dst = data_ + size_;
       uint32_t count = size_;
       while (count-- > at) {
         new (dst) T(std::move(*src));
+        src->~T();
         dst--;
         src--;
       }
@@ -282,7 +303,13 @@ struct Vector {
   }
 
   inline void erase_at(uint32_t at, uint32_t count = 1) {
-    assert(at < size_);
+    assert(at <= size_);
+    if (at >= size_)
+      return;
+    // Clamp count so at + count can never run past the end
+    // (which would underflow move_count below).
+    if (count > size_ - at)
+      count = size_ - at;
     if (count != 0) {
       uint32_t src_offset = at + count;
       uint32_t move_count = size_ - src_offset;
@@ -293,7 +320,10 @@ struct Vector {
       } else if constexpr (std::is_move_constructible_v<T>) {
         destroy_n(dst, count);
         for (uint32_t i = 0; i < move_count; i++) {
+          // dst[i] is already destroyed: either by destroy_n above
+          // (i < count) or as src[i - count] in an earlier step.
           new (&dst[i]) T(std::move(src[i]));
+          src[i].~T();
         }
       } else if constexpr (std::is_copy_constructible_v<T>) {
         destroy_n(dst, count);
@@ -312,8 +342,12 @@ struct Vector {
   }
 
   inline void erase(T* begin, T* end) {
-    assert(begin >= data_ && end < (data_ + size_));
-    erase_at(begin - data_, end - begin);
+    // end may be one past the last element (erase to the end),
+    // matching the usual [begin, end) convention.
+    assert(begin >= data_ && end <= (data_ + size_) && begin <= end);
+    if (begin == end)
+      return;
+    erase_at((uint32_t)(begin - data_), (uint32_t)(end - begin));
   }
 
   inline void reserve(uint32_t n) {
@@ -340,7 +374,6 @@ struct Vector {
     if (size > size_) {
       reserve(size);
       fill_n(data_ + size_, default_value, size - size_);
-      return;
     }
     if constexpr (!std::is_trivially_destructible_v<T>) {
       if (size < size_) {
@@ -364,7 +397,9 @@ struct Vector {
   }
 
   inline void expand_capacity(uint32_t added_capacity) {
-    reserve_internal_(size_ + added_capacity);
+    // Only grow: reserve_internal_ would reallocate (and possibly
+    // shrink below current capacity) even when capacity suffices.
+    reserve(size_ + added_capacity);
   }
 
   inline void clear() {
@@ -383,6 +418,9 @@ struct Vector {
     if (data_) {
       if constexpr (std::is_move_constructible_v<T>) {
         move_initialize_n(new_data, data_, size_);
+        // Destroy moved-from originals; freeing alone leaks any
+        // resources they still own.
+        destroy_n(data_, size_);
       } else if constexpr (std::is_copy_constructible_v<T>) {
         copy_initialize_n(new_data, data_, size_);
         destroy_n(data_, size_);

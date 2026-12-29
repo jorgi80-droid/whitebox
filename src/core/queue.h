@@ -27,7 +27,7 @@ struct LocalQueue {
 
   inline bool push(const T& value) {
     if (num_items_written() == capacity)
-      if (!reserve(capacity + (capacity / 2)))
+      if (!reserve(capacity + (capacity / 2) + 1))
         return false;
 
     *write_ptr = value;
@@ -38,7 +38,7 @@ struct LocalQueue {
 
   inline bool push(T&& value) {
     if (num_items_written() == capacity)
-      if (!reserve(capacity + (capacity / 2)))
+      if (!reserve(capacity + (capacity / 2) + 1))
         return false;
 
     *write_ptr = std::move(value);
@@ -67,10 +67,10 @@ struct LocalQueue {
     return *read_ptr;
   }
   inline T& back() {
-    return *write_ptr;
+    return *(write_ptr - 1);
   }
   inline const T& back() const {
-    return *write_ptr;
+    return *(write_ptr - 1);
   }
   inline size_t size() const noexcept {
     return write_ptr - read_ptr;
@@ -97,14 +97,20 @@ struct LocalQueue {
       if (new_storage == nullptr)
         return false;
 
-      std::memcpy(new_storage, data, num_items_written() * sizeof(T));
+      // Save offsets before replacing data: num_items_read()/written()
+      // are computed relative to data, so reading them after the
+      // assignment would produce garbage pointers.
+      const size_t read_offset = num_items_read();
+      const size_t write_offset = num_items_written();
+
+      std::memcpy(new_storage, data, write_offset * sizeof(T));
 
       if (data != local_storage)
         std::free(data);
 
       data = new_storage;
-      read_ptr = new_storage + num_items_read();
-      write_ptr = new_storage + num_items_written();
+      read_ptr = new_storage + read_offset;
+      write_ptr = new_storage + write_offset;
       capacity = n;
     }
 

@@ -642,24 +642,10 @@ void Track::process(
     }
   }
 
+  // Start from silence in the effect buffer before rendering clips
+  // into it; without a plugin the caller already cleared output.
   if (plugin_instance)
     write_buffer.clear();
-
-  if (plugin_instance) {
-    PluginProcessInfo process_info;
-    process_info.sample_count = output_buffer.n_samples;
-    process_info.input_buffer_count = 1;
-    process_info.output_buffer_count = 1;
-    process_info.input_buffer = &write_buffer;
-    process_info.output_buffer = &output_buffer;
-    process_info.input_event_list = &midi_event_list;
-    process_info.sample_rate = sample_rate;
-    process_info.tempo = 60.0 / beat_duration;
-    process_info.project_time_in_ppq = start_time;
-    process_info.project_time_in_samples = playhead_in_samples;
-    process_info.playing = playing;
-    plugin_instance->process(process_info);
-  }
 
   if (playing) {
     AudioEvent* next_event = audio_event_buffer.begin();
@@ -721,6 +707,27 @@ void Track::process(
         start_sample = write_buffer.n_samples;
       }
     }
+  }
+
+  // Process the plugin after the sampler has rendered clips into
+  // write_buffer (effect_buffer when a plugin is present), so the
+  // plugin receives the clip audio and writes it to output_buffer.
+  // Previously this ran before rendering, so clips were silent
+  // on tracks with a plugin.
+  if (plugin_instance) {
+    PluginProcessInfo process_info;
+    process_info.sample_count = output_buffer.n_samples;
+    process_info.input_buffer_count = 1;
+    process_info.output_buffer_count = 1;
+    process_info.input_buffer = &write_buffer;
+    process_info.output_buffer = &output_buffer;
+    process_info.input_event_list = &midi_event_list;
+    process_info.sample_rate = sample_rate;
+    process_info.tempo = 60.0 / beat_duration;
+    process_info.project_time_in_ppq = start_time;
+    process_info.project_time_in_samples = playhead_in_samples;
+    process_info.playing = playing;
+    plugin_instance->process(process_info);
   }
 
   // process_test_synth(write_buffer, sample_rate, playing);
