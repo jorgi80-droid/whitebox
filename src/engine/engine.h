@@ -37,6 +37,10 @@ struct Engine {
 
   std::string project_filename = "untitled.wb";
   ProjectInfo project_info;
+  // Master output level in dB, persisted as "main_vol" in the
+  // project file and applied to the mixed output in process().
+  // Atomic: written by UI/load, read by the audio thread.
+  std::atomic<float> main_volume_db{ 0.0f };
   std::vector<Track*> tracks;
 
   // Threading discipline (WB-005/WB-007):

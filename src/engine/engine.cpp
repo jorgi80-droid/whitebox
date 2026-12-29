@@ -1530,6 +1530,10 @@ PluginInterface* Engine::add_plugin_to_track(Track* track, PluginUID uid) {
     Log::error("Failed to open plugin");
     return nullptr;
   }
+  // Remember the DB identity so project save can write the plugin
+  // reference back and load can reopen the same plugin.
+  std::memcpy(plugin->uid, uid, sizeof(plugin->uid));
+  plugin->has_uid = true;
 
   uint32_t default_input_bus = 0;
   uint32_t default_output_bus = 0;
@@ -1624,6 +1628,7 @@ PluginInterface* Engine::add_plugin_to_track(Track* track, PluginUID uid) {
     track->default_input_bus = default_input_bus;
     track->default_output_bus = default_output_bus;
     track->plugin_instance = candidate;
+    track->saved_plugin_ref = {};
     editor_lock.unlock();
   };
 
@@ -1641,6 +1646,7 @@ void Engine::delete_plugin_from_track(Track* track) {
   editor_lock.lock();
   plugin = track->plugin_instance;
   track->plugin_instance = nullptr;
+  track->saved_plugin_ref = {};
   editor_lock.unlock();
   close_plugin_instance(plugin);
 }
@@ -1777,16 +1783,20 @@ void Engine::process(const AudioBuffer<float>& input_buffer, AudioBuffer<float>&
 
   editor_lock.unlock();
 
-  // Output buffer is owned by the audio caller, so clipping it does
-  // not need the editor lock; keeping it outside shortens the hold.
+  // Output buffer is owned by the audio caller, so applying the
+  // master level and clipping it does not need the editor lock;
+  // keeping it outside shortens the hold.
+  float main_gain = math::db_to_linear(main_volume_db.load(std::memory_order_relaxed));
   for (uint32_t i = 0; i < output_buffer.n_channels; i++) {
     float* channel = output_buffer.get_write_pointer(i);
     for (uint32_t j = 0; j < output_buffer.n_samples; j++) {
-      if (channel[j] > 1.0) {
-        channel[j] = 1.0;
-      } else if (channel[j] < -1.0) {
-        channel[j] = -1.0;
+      float sample = channel[j] * main_gain;
+      if (sample > 1.0f) {
+        sample = 1.0f;
+      } else if (sample < -1.0f) {
+        sample = -1.0f;
       }
+      channel[j] = sample;
     }
   }
 

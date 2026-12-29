@@ -42,6 +42,7 @@ inline constexpr uint32_t project_max_midi_assets = 100000;
 inline constexpr uint32_t project_max_notes_per_asset = 10000000;
 inline constexpr uint32_t project_max_tracks = 10000;
 inline constexpr uint32_t project_max_clips_per_track = 100000;
+inline constexpr uint32_t project_max_plugin_params = 100000;
 
 inline bool project_is_finite_number(MsgpackView v) {
   return v.is_num() && std::isfinite(v.as_number<double>(0.0));
@@ -205,8 +206,43 @@ inline ProjectValidateResult validate_project_view(MsgpackView view) {
           !project_optional_number(track, "pan", -100.0, 100.0) ||
           !project_optional_bool(track, "shown") ||
           !project_optional_bool(track, "solo") ||
-          !project_optional_bool(track, "mute"))
+          !project_optional_bool(track, "mute") ||
+          // Track input (WB-009): type is TrackInputType 0..3.
+          !project_optional_number(track, "input_type", 0.0, 3.0) ||
+          !project_optional_number(track, "input_index", 0.0, 16777215.0) ||
+          !project_optional_bool(track, "armed"))
         return ProjectValidateResult::Invalid;
+      if (MsgpackView plugin = track.map_find("plugin")) {
+        // Plugin reference (WB-009): {format, uid[16], name,
+        // params[[id, normalized], ...]}. All optional inside, but
+        // present fields must be well-formed.
+        if (!plugin.is_map() ||
+            !project_optional_number(plugin, "format", 0.0, 1.0) ||
+            !project_optional_string(plugin, "name"))
+          return ProjectValidateResult::Invalid;
+        if (MsgpackView uid = plugin.map_find("uid")) {
+          if (!uid.is_array() || uid.array_size() != 16)
+            return ProjectValidateResult::Invalid;
+          for (uint32_t b = 0; b < 16; b++) {
+            if (!project_is_integer_in_range(uid.array_get(b), 0.0, 255.0))
+              return ProjectValidateResult::Invalid;
+          }
+        }
+        if (MsgpackView params = plugin.map_find("params")) {
+          if (!params.is_array() || params.array_size() > project_max_plugin_params)
+            return ProjectValidateResult::Invalid;
+          for (uint32_t p = 0; p < params.array_size(); p++) {
+            MsgpackView row = params.array_get(p);
+            if (!row.is_array() || row.array_size() < 2 ||
+                !project_is_integer_in_range(row.array_get(0), 0.0, 4294967295.0) ||
+                !project_is_finite_number(row.array_get(1)))
+              return ProjectValidateResult::Invalid;
+            double normalized = row.array_get(1).as_number<double>(0.0);
+            if (normalized < 0.0 || normalized > 1.0)
+              return ProjectValidateResult::Invalid;
+          }
+        }
+      }
 
       MsgpackView clips = track.map_find("clips");
       if (!clips)

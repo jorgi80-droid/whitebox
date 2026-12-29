@@ -130,6 +130,7 @@ set(WB_SOURCES
     "src/engine/param_changes.h"
     "src/engine/project.cpp"
     "src/engine/project.h"
+    "src/engine/project_atomic.h"
     "src/engine/project_validate.h"
     "src/engine/test_synth.cpp"
     "src/engine/test_synth.h"

@@ -5,6 +5,7 @@
 #include "core/serdes.h"
 #include "core/stream.h"
 #include "core/vector.h"
+#include "engine/project_atomic.h"
 #include "engine/project_validate.h"
 #include "engine/track.h"
 #include "ui/browser.h"
@@ -57,6 +58,7 @@ ProjectFileResult read_project_file(
 
     engine.set_bpm(initial_bpm);
     engine.set_playhead_position(playhead_pos);
+    engine.main_volume_db.store(project.map_find("main_vol").as_number(0.0f), std::memory_order_relaxed);
     timeline.min_hscroll = project.map_find("timeline_view_min").as_number(0.0);
     timeline.max_hscroll = project.map_find("timeline_view_max").as_number(1.0);
 
@@ -196,6 +198,29 @@ ProjectFileResult read_project_file(
         }
         track->name = std::move(name);
         track->ui_parameter_state.solo = solo;
+        // Track input (WB-009). The input group registration happens
+        // after the track is published, via set_track_input below.
+        track->input.type = (TrackInputType)track_info.map_find("input_type").as_number(0u);
+        track->input.index = track_info.map_find("input_index").as_number(0u);
+        track->input_attr.armed = track_info.map_find("armed").as_bool(false);
+        if (auto plugin = track_info.map_find("plugin")) {
+          Track::SavedPluginRef ref;
+          ref.present = true;
+          ref.format = (PluginFormat)plugin.map_find("format").as_number<uint8_t>(1);
+          ref.name = std::string{ plugin.map_find("name").as_str() };
+          if (auto uid = plugin.map_find("uid")) {
+            for (uint32_t b = 0; b < 16 && b < uid.array_size(); b++)
+              ref.uid[b] = uid.array_get(b).as_number<uint8_t>(0);
+          }
+          if (auto params = plugin.map_find("params")) {
+            for (uint32_t p = 0; p < params.array_size(); p++) {
+              auto row = params.array_get(p);
+              ref.params.emplace_back(row.array_get(0).as_number<uint32_t>(0),
+                                      row.array_get(1).as_number<double>(0.0));
+            }
+          }
+          track->saved_plugin_ref = std::move(ref);
+        }
         loaded_tracks.push_back(track);
 
         if (auto clips = track_info.map_find("clips")) {
@@ -273,12 +298,51 @@ ProjectFileResult read_project_file(
       }
     }
 
+    uint32_t first_loaded_slot = (uint32_t)engine.tracks.size();
     for (Track* track : loaded_tracks)
       engine.tracks.push_back(track);
+
+    // Register track inputs and reopen plugins now that the tracks
+    // are published. A plugin that cannot be reopened (missing
+    // from the DB, audio not configured yet) keeps its saved
+    // reference on the track, so the next save writes it back
+    // instead of silently dropping it.
+    for (uint32_t i = 0; i < loaded_tracks.size(); i++) {
+      Track* track = loaded_tracks[i];
+      if (track->input.type != TrackInputType::None || track->input_attr.armed)
+        engine.set_track_input(first_loaded_slot + i, track->input.type, track->input.index, track->input_attr.armed);
+      if (!track->saved_plugin_ref.present)
+        continue;
+      Track::SavedPluginRef ref = track->saved_plugin_ref;
+      PluginInterface* plugin = engine.add_plugin_to_track(track, ref.uid);
+      if (plugin == nullptr) {
+        Log::error(
+            "Cannot reopen plugin '{}' on track '{}'; keeping its saved reference", ref.name, track->name);
+        continue;
+      }
+      for (const auto& [param_id, value] : ref.params) {
+        if (WB_PLUG_FAIL(plugin->set_param_normalized_value(param_id, value)))
+          Log::warn("Cannot restore parameter {} of plugin '{}'", param_id, ref.name);
+      }
+    }
   }
 
   return ProjectFileResult::Ok;
 }
+
+namespace {
+
+// In-memory sink for MsgpackWriter: the whole project is serialized
+// before any file is touched, so a serialization or validation
+// failure can never truncate the existing project file.
+struct ProjectBuffer {
+  std::string bytes;
+  void write(const char* data, size_t size) {
+    bytes.append(data, size);
+  }
+};
+
+}  // namespace
 
 ProjectFileResult write_project_file(
     const std::filesystem::path& filepath,
@@ -286,13 +350,62 @@ ProjectFileResult write_project_file(
     SampleTable& sample_table,
     MidiTable& midi_table,
     TimelineWindow& timeline) {
-  File file;
-  if (!file.open(filepath, IOOpenMode::Write | IOOpenMode::Truncate))
-    return ProjectFileResult::ErrCannotAccessFile;
-
   std::unordered_map<MidiAsset*, uint32_t> midi_index_map;
   std::unordered_map<SampleAsset*, uint32_t> sample_index_map;
-  MsgpackWriter w(file);
+  std::vector<SampleAsset*> sample_order;
+  for (auto& sample : sample_table.samples) {
+    sample_index_map.emplace(&sample.second, (uint32_t)sample_order.size());
+    sample_order.push_back(&sample.second);
+  }
+  {
+    uint32_t idx = 0;
+    auto midi_asset_ptr = midi_table.allocated_assets.next_;
+    while (auto asset = static_cast<MidiAsset*>(midi_asset_ptr)) {
+      midi_index_map.emplace(asset, idx++);
+      midi_asset_ptr = asset->next_;
+    }
+  }
+
+  // Validate every reference before serializing. An unregistered or
+  // null asset used to silently become index 0 through
+  // unordered_map::operator[]; now it is an explicit save error and
+  // the existing project file stays untouched.
+  for (Track* track : engine.tracks) {
+    if (track == nullptr) {
+      Log::error("Cannot save project: null track");
+      return ProjectFileResult::ErrCorruptedFile;
+    }
+    for (Clip* clip : track->clips) {
+      if (clip == nullptr) {
+        Log::error("Cannot save project: null clip on track '{}'", track->name);
+        return ProjectFileResult::ErrCorruptedFile;
+      }
+      switch (clip->type) {
+        case ClipType::Audio:
+          if (clip->audio.asset == nullptr || sample_index_map.find(clip->audio.asset) == sample_index_map.end()) {
+            Log::error("Cannot save project: clip '{}' references an unregistered sample asset", clip->name);
+            return ProjectFileResult::ErrCorruptedFile;
+          }
+          break;
+        case ClipType::Midi:
+          if (clip->midi.asset == nullptr || midi_index_map.find(clip->midi.asset) == midi_index_map.end()) {
+            Log::error("Cannot save project: clip '{}' references an unregistered MIDI asset", clip->name);
+            return ProjectFileResult::ErrCorruptedFile;
+          }
+          break;
+        case ClipType::Unknown:
+          // Empty placeholder clip (e.g. its sample was missing at
+          // load): saved without data, loads back as empty.
+          break;
+        default:
+          Log::error("Cannot save project: clip '{}' has unknown type {}", clip->name, (uint32_t)clip->type);
+          return ProjectFileResult::ErrCorruptedFile;
+      }
+    }
+  }
+
+  ProjectBuffer buffer;
+  MsgpackWriter w(buffer);
   w.write_map(1);
   w.write_kv_map("wbpr", 10);
   w.write_kv_num("version", 1);
@@ -300,7 +413,7 @@ ProjectFileResult write_project_file(
   w.write_kv_num("playhead_pos", engine.playhead_pos());
   w.write_kv_num("timeline_view_min", timeline.min_hscroll);
   w.write_kv_num("timeline_view_max", timeline.max_hscroll);
-  w.write_kv_num("main_vol", 0.0f);
+  w.write_kv_num("main_vol", engine.main_volume_db.load(std::memory_order_relaxed));
 
   w.write_kv_map("project_info", 4);
   {
@@ -310,27 +423,19 @@ ProjectFileResult write_project_file(
     w.write_kv_str("desc", engine.project_info.description);
   }
 
-  w.write_kv_array("sample_table", sample_table.samples.size());
-  {
-    uint32_t idx = 0;
-    for (auto& sample : sample_table.samples) {
-      std::string path = sample.second.sample_instance.path.string();
-      w.write_str(path);
-      sample_index_map.emplace(&sample.second, idx);
-      idx++;
-    }
-  }
+  w.write_kv_array("sample_table", (uint32_t)sample_order.size());
+  for (SampleAsset* sample : sample_order)
+    w.write_str(sample->sample_instance.path.string());
 
   w.write_kv_array("midi_table", midi_table.midi_assets.num_allocated);
   {
-    uint32_t idx = 0;
     auto midi_asset_ptr = midi_table.allocated_assets.next_;
     while (auto asset = static_cast<MidiAsset*>(midi_asset_ptr)) {
       MidiData& data = asset->data;
       w.write_map(3);
       w.write_kv_num("min_note", data.min_note);
       w.write_kv_num("max_note", data.max_note);
-      w.write_kv_array("notes", data.note_sequence.size());
+      w.write_kv_array("notes", (uint32_t)data.note_sequence.size());
       for (const MidiNote& note : data.note_sequence) {
         w.write_array(5);
         w.write_num(note.min_time);
@@ -339,16 +444,18 @@ ProjectFileResult write_project_file(
         w.write_num(note.flags);
         w.write_num(note.velocity);
       }
-      midi_index_map.emplace(asset, idx);
       midi_asset_ptr = asset->next_;
-      idx++;
     }
   }
 
-  w.write_kv_array("tracks", engine.tracks.size());
+  w.write_kv_array("tracks", (uint32_t)engine.tracks.size());
   {
     for (Track* track : engine.tracks) {
-      w.write_map(9);
+      // Plugin reference: live instance first, otherwise the saved
+      // reference that could not be reopened at load time.
+      PluginInterface* plugin = track->plugin_instance;
+      bool has_plugin = (plugin != nullptr && plugin->has_uid) || track->saved_plugin_ref.present;
+      w.write_map(has_plugin ? 13 : 12);
       w.write_kv_str("name", track->name);
       w.write_kv_num("col", track->color.to_uint32());
       w.write_kv_num("height", track->height);
@@ -357,10 +464,56 @@ ProjectFileResult write_project_file(
       w.write_kv_bool("mute", track->ui_parameter_state.mute);
       w.write_kv_bool("solo", track->ui_parameter_state.solo);
       w.write_kv_bool("shown", track->shown);
+      w.write_kv_num("input_type", (uint32_t)track->input.type);
+      w.write_kv_num("input_index", track->input.index);
+      w.write_kv_bool("armed", track->input_attr.armed);
+      if (has_plugin) {
+        w.write_kv_map("plugin", 4);
+        if (plugin != nullptr && plugin->has_uid) {
+          w.write_kv_num("format", (uint8_t)plugin->format);
+          w.write_kv_array("uid", 16);
+          for (int b = 0; b < 16; b++)
+            w.write_num(plugin->uid[b]);
+          w.write_kv_str("name", plugin->get_name() ? plugin->get_name() : "");
+          // Parameter values are the persisted state; there is no
+          // opaque state-blob API in PluginInterface yet.
+          uint32_t param_count = plugin->get_param_count();
+          std::vector<std::pair<uint32_t, double>> params;
+          for (uint32_t i = 0; i < param_count; i++) {
+            PluginParamInfo info{};
+            if (WB_PLUG_FAIL(plugin->get_plugin_param_info(i, &info)))
+              continue;
+            double value = 0.0;
+            if (WB_PLUG_FAIL(plugin->get_param_normalized_value(info.id, &value)))
+              continue;
+            params.emplace_back(info.id, value);
+          }
+          w.write_kv_array("params", (uint32_t)params.size());
+          for (const auto& [param_id, value] : params) {
+            w.write_array(2);
+            w.write_num(param_id);
+            w.write_num(value);
+          }
+        } else {
+          const Track::SavedPluginRef& ref = track->saved_plugin_ref;
+          w.write_kv_num("format", (uint8_t)ref.format);
+          w.write_kv_array("uid", 16);
+          for (int b = 0; b < 16; b++)
+            w.write_num(ref.uid[b]);
+          w.write_kv_str("name", ref.name);
+          w.write_kv_array("params", (uint32_t)ref.params.size());
+          for (const auto& [param_id, value] : ref.params) {
+            w.write_array(2);
+            w.write_num(param_id);
+            w.write_num(value);
+          }
+        }
+      }
 
-      w.write_kv_array("clips", track->clips.size());
+      w.write_kv_array("clips", (uint32_t)track->clips.size());
       for (Clip* clip : track->clips) {
-        w.write_map(8);
+        bool has_data = clip->type == ClipType::Audio || clip->type == ClipType::Midi;
+        w.write_map(has_data ? 8 : 7);
         w.write_kv_num("type", (uint8_t)clip->type);
         w.write_kv_str("name", clip->name);
         w.write_kv_num("col", clip->color.to_uint32());
@@ -371,24 +524,32 @@ ProjectFileResult write_project_file(
 
         switch (clip->type) {
           case ClipType::Audio:
-            w.write_kv_map("data", 4);
-            w.write_kv_num("asset_id", sample_index_map[clip->audio.asset]);
+            w.write_kv_map("data", 5);
+            w.write_kv_num("asset_id", sample_index_map.at(clip->audio.asset));
             w.write_kv_num("fstart", clip->audio.fade_start);
             w.write_kv_num("fend", clip->audio.fade_end);
+            w.write_kv_num("speed", clip->audio.speed);
             w.write_kv_num("gain", clip->audio.gain);
             break;
           case ClipType::Midi:
             w.write_kv_map("data", 3);
-            w.write_kv_num("asset_id", midi_index_map[clip->midi.asset]);
+            w.write_kv_num("asset_id", midi_index_map.at(clip->midi.asset));
             w.write_kv_num("trans", clip->midi.transpose);
             w.write_kv_num("rate", clip->midi.rate);
             break;
-          default: WB_UNREACHABLE();
+          default:
+            break;
         }
       }
     }
   }
 
+  // Atomic replace: temp file in the same directory, fsync, rename
+  // over the target. Any failure leaves the old project untouched.
+  if (!atomic_write_file(filepath, buffer.bytes.data(), buffer.bytes.size())) {
+    Log::error("Failed to save project {}", filepath.string());
+    return ProjectFileResult::ErrCannotAccessFile;
+  }
   return ProjectFileResult::Ok;
 }
 

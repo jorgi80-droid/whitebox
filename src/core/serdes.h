@@ -11,10 +11,10 @@
 
 namespace wb {
 
+template<typename Writer>
 struct MsgpackWriter {
-  msgpack::packer<File> pk_;
+  msgpack::packer<Writer> pk_;
 
-  template<IOWriter Writer>
   MsgpackWriter(Writer& writer) : pk_(writer) {
   }
 

@@ -13,15 +13,15 @@ Aturan log (keputusan Camila, 2026-12-30):
 - Status fixed hanya bila verifikasi lulus. Belum terverifikasi di
   Windows Camila ditulis apa adanya.
 
-Terakhir diperbarui: 2026-12-30 00:47 WIB
+Terakhir diperbarui: 2026-12-30 01:07 WIB
 
 ## Ringkasan status
 
-- Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-020.
-- Sebagian: WB-008 (sandbox scan + reload component), WB-009
-  (note invalid saat load), WB-011.
-- Masih open: WB-005 (sebagian), WB-007 (sebagian), WB-008, WB-009, WB-010,
-  WB-012, WB-013, WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
+- Fixed: WB-001, WB-002, WB-003, WB-004, WB-006, WB-009, WB-020.
+- Sebagian: WB-005, WB-007, WB-008 (sandbox scan + reload
+  component), WB-011, WB-014.
+- Masih open: WB-005, WB-007, WB-008, WB-010, WB-012, WB-013,
+  WB-014, WB-015, WB-016, WB-017, WB-018, WB-019.
 
 Catatan koreksi audit: dugaan `Track::query_clip_by_range` deref
 `clips.end()` tidak terbukti (lower_bound custom clamp ke elemen
@@ -203,14 +203,26 @@ terakhir), jadi tidak didaftarkan sebagai bug.
   terverifikasi.
 
 ### WB-009 — Project save tidak atomik dan kehilangan data
-- Severity: tinggi. Status: open.
-- File: `src/engine/project.cpp`.
-- Masalah: file di-truncate sebelum serialisasi dan error tulis
-  diabaikan; speed clip, solo/active, main volume, plugin/input track
-  tidak tersimpan benar; asset tak terdaftar diam-diam jadi indeks 0;
-  note MIDI invalid saat load menggeser/menghilangkan note valid
-  (bagian note ini fixed 2026-12-30 00:34 WIB bersama WB-002;
-  sisa save atomik/kehilangan data masih open).
+- Severity: tinggi. Status: **fixed 2026-12-30 01:07 WIB**.
+- File: `src/engine/project.cpp`, `src/engine/project_atomic.h`.
+- Masalah awal: file di-truncate sebelum serialisasi dan error
+  tulis diabaikan; speed clip, solo/active, main volume,
+  plugin/input track tidak tersimpan benar; asset tak terdaftar
+  diam-diam jadi indeks 0; note MIDI invalid saat load
+  menggeser/menghilangkan note valid (bagian note fixed
+  2026-12-30 00:34 WIB bersama WB-002).
+- Fix: serialisasi ke memori, tulis file sementara di direktori
+  sama, flush+fsync, rename atomik; gagal di tahap mana pun file
+  lama utuh dan file sementara dibersihkan. Speed, main_vol nyata,
+  input track, dan referensi plugin (format/UID/nama/nilai
+  parameter) tersimpan dan termuat; plugin dibuka ulang saat load,
+  yang gagal dibuka referensinya tetap disimpan untuk save
+  berikutnya. Asset tak terdaftar = error eksplisit. Format tetap
+  v1 dengan field opsional, file lama tetap terbaca.
+- Sisa terkait, bukan WB-009: state blob opaque plugin belum ada
+  API-nya di PluginInterface, yang dipersist nilai parameter
+  ternormalisasi. Build MSVC dan save/load berplugin di Windows
+  belum terverifikasi.
 
 ### WB-010 — Bounds API engine dan kandidat crash runtime
 - Severity: sedang. Status: open (sebagian kandidat, perlu runtime).

@@ -138,6 +138,8 @@ struct VST3PluginWrapper : public PluginInterface, public Steinberg::Vst::ICompo
   PluginResult start_processing() override;
   PluginResult stop_processing() override;
   void transfer_param(uint32_t param_id, double normalized_value) override;
+  PluginResult get_param_normalized_value(uint32_t param_id, double* value) const override;
+  PluginResult set_param_normalized_value(uint32_t param_id, double normalized_value) override;
   PluginResult apply_pending_restart(uint32_t max_samples_per_block, double sample_rate) override;
   PluginResult process(PluginProcessInfo& process_info) override;
 

@@ -117,6 +117,12 @@ struct PluginInterface {
   std::atomic<uint32_t> pending_restart_flags{ 0 };
   PluginFormat format;
   bool is_plugin_valid = false;
+  // Plugin DB key this instance was opened with (set by
+  // Engine::add_plugin_to_track). Persisted in the project file so
+  // the same plugin can be reopened on load; has_uid is false for
+  // instances created without a DB identity.
+  uint8_t uid[16]{};
+  bool has_uid = false;
 
   PluginInterface(uint64_t module_hash, PluginFormat format);
   
@@ -148,6 +154,19 @@ struct PluginInterface {
   virtual PluginResult start_processing() = 0;
   virtual PluginResult stop_processing() = 0;
   virtual void transfer_param(uint32_t param_id, double normalized_value) = 0;
+  // Normalized parameter value access for project save/load. There
+  // is no opaque state-blob API yet; parameter values are what can
+  // be persisted honestly. Default: unsupported.
+  virtual PluginResult get_param_normalized_value(uint32_t param_id, double* value) const {
+    (void)param_id;
+    (void)value;
+    return PluginResult::Unsupported;
+  }
+  virtual PluginResult set_param_normalized_value(uint32_t param_id, double normalized_value) {
+    (void)param_id;
+    (void)normalized_value;
+    return PluginResult::Unsupported;
+  }
   // Apply a deferred restartComponent request. Called on the UI thread
   // with the engine edit lock held. Default: nothing to apply.
   virtual PluginResult apply_pending_restart(uint32_t max_samples_per_block, double sample_rate) {

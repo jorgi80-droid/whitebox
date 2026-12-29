@@ -146,8 +146,11 @@ void app_render() {
       shutdown_audio_io();
       auto result = write_project_file(*save_file_path, g_engine, g_sample_table, g_midi_table, g_timeline);
       if (result != ProjectFileResult::Ok) {
-        Log::error("Failed to open project {}", (uint32_t)result);
-        assert(false);
+        // Save failed: keep the app running so the project is not
+        // lost; the old file on disk is untouched (atomic save).
+        Log::error("Failed to save project {} (result {})", save_file_path->string(), (uint32_t)result);
+        start_audio_engine();
+        break;
       }
       is_running = false;
       break;

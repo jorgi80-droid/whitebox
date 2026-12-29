@@ -509,6 +509,34 @@ void VST3PluginWrapper::transfer_param(uint32_t param_id, double normalized_valu
   queue->addPoint((int32_t)param_point_offset(max_samples_per_block_), value, index);
 }
 
+PluginResult VST3PluginWrapper::get_param_normalized_value(uint32_t param_id, double* value) const {
+  if (controller_ == nullptr || value == nullptr)
+    return PluginResult::Failed;
+  double normalized = controller_->getParamNormalized(param_id);
+  if (!(normalized >= 0.0))
+    normalized = 0.0;
+  if (normalized > 1.0)
+    normalized = 1.0;
+  *value = normalized;
+  return PluginResult::Ok;
+}
+
+PluginResult VST3PluginWrapper::set_param_normalized_value(uint32_t param_id, double normalized_value) {
+  if (controller_ == nullptr)
+    return PluginResult::Failed;
+  double value = normalized_value;
+  if (!(value >= 0.0))
+    value = 0.0;
+  if (value > 1.0)
+    value = 1.0;
+  if (controller_->setParamNormalized(param_id, value) != Steinberg::kResultOk)
+    return PluginResult::Failed;
+  // Also queue the value for the processor so the DSP side hears
+  // the restored value on the next block, not only the editor.
+  transfer_param(param_id, value);
+  return PluginResult::Ok;
+}
+
 PluginResult VST3PluginWrapper::apply_pending_restart(uint32_t max_samples_per_block, double sample_rate) {
   uint32_t flags = pending_restart_flags.exchange(0, std::memory_order_acq_rel);
   if (flags == 0)

@@ -4,6 +4,7 @@
 #include <string>
 
 #include "core/serdes.h"
+#include "engine/project_atomic.h"
 #include "engine/project_validate.h"
 #include "plughost/plugin_info_codec.h"
 
@@ -277,4 +278,155 @@ TEST_CASE("Plugin DB record codec rejects corrupt records") {
     REQUIRE_FALSE(decode("", &info));
     REQUIRE(info.name == "keep-me");
   }
+}
+
+TEST_CASE("Atomic project write replaces whole file or leaves it untouched") {
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / "wb009-atomic-test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  fs::path target = dir / "song.wb";
+
+  auto read_all = [&]() {
+    std::string out;
+    FILE* f = std::fopen(target.c_str(), "rb");
+    if (!f)
+      return out;
+    char buf[256];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) != 0)
+      out.append(buf, n);
+    std::fclose(f);
+    return out;
+  };
+  auto temp_leftovers = [&]() {
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (entry.path().filename().string().find(".tmp-") != std::string::npos)
+        count++;
+    }
+    return count;
+  };
+
+  SECTION("create then replace") {
+    REQUIRE(atomic_write_file(target, "old-project", 11));
+    REQUIRE(read_all() == "old-project");
+    REQUIRE(atomic_write_file(target, "new-project-content", 19));
+    REQUIRE(read_all() == "new-project-content");
+    REQUIRE(temp_leftovers() == 0);
+  }
+  SECTION("failed write keeps the old file") {
+    REQUIRE(atomic_write_file(target, "old-project", 11));
+    REQUIRE_FALSE(atomic_write_file(target, "partial-new", 11, AtomicWriteFault::FailWrite));
+    REQUIRE(read_all() == "old-project");
+    REQUIRE(temp_leftovers() == 0);
+  }
+  SECTION("failed rename keeps the old file") {
+    REQUIRE(atomic_write_file(target, "old-project", 11));
+    REQUIRE_FALSE(atomic_write_file(target, "new-project", 11, AtomicWriteFault::FailRename));
+    REQUIRE(read_all() == "old-project");
+    REQUIRE(temp_leftovers() == 0);
+  }
+  SECTION("missing directory is an error, not a crash") {
+    REQUIRE_FALSE(atomic_write_file(dir / "nope" / "song.wb", "x", 1));
+  }
+  fs::remove_all(dir, ec);
+}
+
+TEST_CASE("Project v1 optional WB-009 fields validate and round-trip") {
+  // Same shape write_project_file now produces: main_vol, track
+  // input/armed, plugin reference with params, clip speed.
+  msgpack::sbuffer buf;
+  msgpack::packer<msgpack::sbuffer> pk(buf);
+  auto kv = [&](const char* key) {
+    pk.pack_str(std::strlen(key));
+    pk.pack_str_body(key, std::strlen(key));
+  };
+  pk.pack_map(1);
+  kv("wbpr");
+  pk.pack_map(6);
+  kv("version");
+  pk.pack_uint32(1);
+  kv("bpm");
+  pk.pack_double(130.0);
+  kv("main_vol");
+  pk.pack_float(-6.0f);
+  kv("sample_table");
+  pk.pack_array(1);
+  pk.pack_str(8);
+  pk.pack_str_body("kick.wav", 8);
+  kv("midi_table");
+  pk.pack_array(0);
+  kv("tracks");
+  pk.pack_array(1);
+  pk.pack_map(7);
+  kv("name");
+  pk.pack_str(5);
+  pk.pack_str_body("Track", 5);
+  kv("solo");
+  pk.pack_true();
+  kv("input_type");
+  pk.pack_uint32(2);
+  kv("input_index");
+  pk.pack_uint32(1);
+  kv("armed");
+  pk.pack_true();
+  kv("plugin");
+  pk.pack_map(4);
+  kv("format");
+  pk.pack_uint32(1);
+  kv("uid");
+  pk.pack_array(16);
+  for (int i = 0; i < 16; i++)
+    pk.pack_uint32((uint32_t)i);
+  kv("name");
+  pk.pack_str(5);
+  pk.pack_str_body("Serum", 5);
+  kv("params");
+  pk.pack_array(2);
+  pk.pack_array(2);
+  pk.pack_uint32(42);
+  pk.pack_double(0.25);
+  pk.pack_array(2);
+  pk.pack_uint32(7);
+  pk.pack_double(1.0);
+  kv("clips");
+  pk.pack_array(1);
+  pk.pack_map(5);
+  kv("type");
+  pk.pack_uint32(1);
+  kv("active");
+  pk.pack_false();
+  kv("start");
+  pk.pack_double(0.0);
+  kv("end");
+  pk.pack_double(4.0);
+  kv("data");
+  pk.pack_map(2);
+  kv("asset_id");
+  pk.pack_uint32(0);
+  kv("speed");
+  pk.pack_double(1.5);
+
+  std::string bytes(buf.data(), buf.size());
+  REQUIRE(validate_bytes(bytes) == ProjectValidateResult::Ok);
+
+  MsgpackReader reader(bytes.data(), bytes.size());
+  REQUIRE(reader.is_valid());
+  MsgpackView project = reader.get_view().map_find("wbpr");
+  REQUIRE(project.map_find("main_vol").as_number<float>(0.0f) == -6.0f);
+  MsgpackView track = project.map_find("tracks").array_get(0);
+  REQUIRE(track.map_find("solo").as_bool(false));
+  REQUIRE(track.map_find("input_type").as_number<uint32_t>(0) == 2);
+  REQUIRE(track.map_find("input_index").as_number<uint32_t>(0) == 1);
+  REQUIRE(track.map_find("armed").as_bool(false));
+  MsgpackView plugin = track.map_find("plugin");
+  REQUIRE(plugin.map_find("uid").array_size() == 16);
+  REQUIRE(plugin.map_find("uid").array_get(15).as_number<uint32_t>(0) == 15);
+  REQUIRE(plugin.map_find("params").array_get(0).array_get(0).as_number<uint32_t>(0) == 42);
+  REQUIRE(plugin.map_find("params").array_get(0).array_get(1).as_number<double>(0.0) == 0.25);
+  MsgpackView clip = track.map_find("clips").array_get(0);
+  REQUIRE_FALSE(clip.map_find("active").as_bool(true));
+  REQUIRE(clip.map_find("data").map_find("speed").as_number<double>(0.0) == 1.5);
 }

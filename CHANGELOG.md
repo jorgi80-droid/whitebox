@@ -13,6 +13,66 @@ Aturan log (keputusan Camila, 2026-12-30):
 
 ---
 
+## 2026-12-30 01:07 WIB — P0 WB-009: save atomik dan field project lengkap
+
+Basis: master `04a4b6f`. Tetap C++, master fork saja. Format project
+tetap versi 1; field baru opsional, file v1 lama tetap terbaca dan
+pembaca lama mengabaikan kunci baru.
+
+### Diperbaiki
+
+- WB-009 `src/engine/project_atomic.h` (baru) dan
+  `src/engine/project.cpp`: project diserialisasi penuh ke memori
+  dulu, lalu ditulis ke file sementara di direktori yang sama,
+  di-flush dan di-fsync, kemudian di-rename atomik menggantikan
+  file lama (Windows `MoveFileExW` replace + write-through).
+  Gagal tulis/flush/rename membersihkan file sementara dan file
+  lama tidak berubah. `src/app.cpp`: save gagal saat keluar tidak
+  lagi `assert(false)` dan aplikasi tidak jadi ditutup.
+- WB-009 field yang sekarang tersimpan dan termuat kembali: clip
+  `speed`, `main_vol` nyata (`Engine::main_volume_db`, diterapkan
+  ke output di `Engine::process`), track input
+  (`input_type`/`input_index`/`armed`, didaftarkan ulang saat
+  load), dan referensi plugin per track (format, UID 16 byte,
+  nama, nilai parameter ternormalisasi). Solo/active memang sudah
+  tersimpan sebelumnya dan tetap begitu.
+- WB-009 plugin dibuka ulang saat load lewat
+  `Engine::add_plugin_to_track` dan nilai parameternya
+  diterapkan. Plugin yang tidak bisa dibuka (tidak ada di DB atau
+  audio belum terkonfigurasi) referensinya tetap disimpan di track
+  (`Track::saved_plugin_ref`) dan ditulis kembali pada save
+  berikutnya, tidak hilang diam-diam.
+- WB-009 asset null/tak terdaftar dan clip type tak dikenal saat
+  save sekarang error eksplisit, bukan indeks 0 diam-diam dan
+  bukan `WB_UNREACHABLE`. Clip kosong placeholder tetap tersimpan
+  tanpa data.
+- `src/plughost/plugin_interface.h`: instance mengingat UID DB-nya
+  dan ada API `get/set_param_normalized_value`;
+  `src/plughost/vst3host.cpp` mengimplementasikannya lewat
+  controller VST3. State blob opaque belum ada API-nya, jadi yang
+  dipersist adalah nilai parameter, dicatat apa adanya di BUGS.md.
+- `src/engine/project_validate.h`: validasi field opsional baru
+  (input, plugin UID/params) dengan batas sanity; validasi WB-002
+  tetap berlaku. `src/core/serdes.h`: `MsgpackWriter` kini template
+  atas writer, bisa menulis ke buffer memori.
+
+### Verifikasi
+
+- Test terisolasi ASan+UBSan `test_project`: 171 assertions dalam
+  6 test cases lulus (sebelumnya 144/4), termasuk atomic write
+  create/replace, fault injection gagal tulis dan gagal rename
+  yang membuktikan file lama utuh dan tidak ada sisa file
+  sementara, serta round-trip byte field WB-009.
+- Test lama vector/queue/threading/plugin-lifecycle tetap lulus:
+  384 assertions dalam 22 test cases.
+- `src/engine/project.cpp` dan `src/engine/engine.cpp` lulus
+  syntax-check terisolasi dengan stub header.
+- Belum teruji: build penuh CMake/MSVC, VST3 SDK nyata, dan di
+  Windows Camila — save/load project berplugin, plugin hilang
+  dari DB, dan main volume harus dibuktikan di mesinnya.
+
+---
+
 ## 2026-12-30 00:58 WIB — P0 WB-005/WB-007: disiplin threading UI vs audio
 
 Basis: master `6094cc2`. Tetap C++, master fork saja.

@@ -127,6 +127,20 @@ struct Track {
   // callbacks from it are accepted, callbacks from a replaced plugin
   // are not. Cleared on commit and on setup failure.
   PluginInterface* pending_plugin_instance = nullptr;
+  // Plugin reference read from a project file that could not be
+  // reopened at load time (plugin missing or audio not configured
+  // yet). Kept so the next save writes the reference back instead
+  // of silently dropping the track's plugin. Cleared when a plugin
+  // instance is successfully installed.
+  struct SavedPluginRef {
+    bool present = false;
+    PluginFormat format = PluginFormat::Native;
+    uint8_t uid[16]{};
+    std::string name;
+    // [param_id, normalized value] pairs from the project file.
+    std::vector<std::pair<uint32_t, double>> params;
+  };
+  SavedPluginRef saved_plugin_ref;
   uint32_t default_input_bus = 0;
   uint32_t default_output_bus = 0;
 
